@@ -1,0 +1,2895 @@
+diff --git a/include/basalt/kernels/fp8_ampere/fp8_gemm.cuh b/include/basalt/kernels/fp8_ampere/fp8_gemm.cuh
+new file mode 100644
+--- /dev/null
++++ b/include/basalt/kernels/fp8_ampere/fp8_gemm.cuh
+@@ -0,0 +1,199 @@
++// Adapted from jRodCt, Basalt-Ampere PR #3, b8c80cf309b61d8650eaabdce3af5b4c16240233 (MIT).
++// include/basalt/kernels/fp8_ampere/fp8_gemm.cuh - the sm_86 (Ampere) row-scaled E4M3 W8A8 product.
++//
++// sm_86 has no FP8 tensor cores and no hardware E4M3->float conversion (the F2FP family is sm_89+), so the
++// plain path converts every code in software, ~14 instructions each.  The fallback this replaces paid that
++// conversion once per element per (token, row) pair, because it computed one token per block: the weight was
++// read, and converted, again for every token.  That is the whole cost of the kernel, not the memory traffic.
++//
++// The tiled kernel here stages the weight tile once per block and reuses it across the block's tokens, so each
++// weight element is converted once per block instead of once per token, and the activation tile once per block
++// instead of once per row.  A block covers kTileTokens tokens by kTileRows output rows, marching k in
++// kTileK-byte stages.  The accumulator is per (token, row) and lives in a register for the whole k loop, so a
++// token's output does not depend on how many tokens the call carried or on the token's position in the call.
++//
++// Our existing scalar implementation remains the reference and default in fp8_gemm.cu.
++//
++// Operands (as in basalt/kernels/fp8_gemm.hpp): activation codes x [tokens][k] E4M3 with one FP32 scale per
++// token, weight codes w [rows][k] E4M3 with one BF16 scale per row; out[token][row] = (x[token] . w[row]) *
++// x_scale[token] * w_scale[row].
++#pragma once
++
++#include "basalt/kernels/fp8_gemm.hpp"
++
++#include <cuda_bf16.h>
++#include <cuda_fp8.h>
++#include <cuda_runtime.h>
++
++#include <cstdint>
++
++namespace basalt::kernels::fp8_ampere {
++
++// ---- the tile -------------------------------------------------------------------------------------------------
++constexpr int kTileTokens = 128;   // tokens a block covers
++constexpr int kTileRows = 64;      // output rows a block covers
++constexpr int kTileK = 64;         // bytes of k a stage covers
++constexpr int kTileThreads = 256;
++// The shared row pitch, in bf16 elements, must be a multiple of 8 so that a 16-byte store lands aligned.
++constexpr int kPitch = kTileK + 8;
++// Per thread: kTileTokens/kPerTokenGroups tokens by kTileRows/kPerRowGroups rows.
++constexpr int kPerTokenGroups = kTileThreads / 16;   // 16 thread groups over the tokens
++constexpr int kPerRowGroups = kTileThreads / 16;     // 16 thread groups over the rows
++constexpr int kTokensPerThread = kTileTokens / kPerTokenGroups;   // 8
++constexpr int kRowsPerThread = kTileRows / kPerRowGroups;         // 4
++
++// 16 E4M3 codes -> 16 BF16, packed low half first (bf16 element i of a pair lives in bits 16*(i&1) of the
++// register).  __bfloat16_as_ushort is the bit-preserving conversion: assigning __float2bfloat16 to a uint16_t
++// converts by value and yields denormals.
++__device__ __forceinline__ void cvt16_e4m3_to_bf16(const uint4& v, uint4& o0, uint4& o1) {
++    const std::uint8_t* b = reinterpret_cast<const std::uint8_t*>(&v);
++    alignas(4) uint16_t t[16];
++#pragma unroll
++    for (int i = 0; i < 16; ++i)
++        t[i] = __bfloat16_as_ushort(__float2bfloat16(float(*reinterpret_cast<const __nv_fp8_e4m3*>(&b[i]))));
++    o0 = make_uint4(*reinterpret_cast<const uint32_t*>(&t[0]), *reinterpret_cast<const uint32_t*>(&t[2]),
++                    *reinterpret_cast<const uint32_t*>(&t[4]), *reinterpret_cast<const uint32_t*>(&t[6]));
++    o1 = make_uint4(*reinterpret_cast<const uint32_t*>(&t[8]), *reinterpret_cast<const uint32_t*>(&t[10]),
++                    *reinterpret_cast<const uint32_t*>(&t[12]), *reinterpret_cast<const uint32_t*>(&t[14]));
++}
++
++// 4 BF16 -> 4 float.
++__device__ __forceinline__ void ld4_bf16(const __nv_bfloat16* p, float* f) {
++    const uint2 raw = *reinterpret_cast<const uint2*>(p);
++    const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
++    const float2 a = __bfloat1622float2(h[0]);
++    const float2 b = __bfloat1622float2(h[1]);
++    f[0] = a.x; f[1] = a.y; f[2] = b.x; f[3] = b.y;
++}
++
++// ---- the tiled product ----------------------------------------------------------------------------------------
++// Mode: 0 BF16 out, 1 FP32 out, 2 the SwiGLU gate|up product (the up rows follow the gate rows), 3 the shared
++// expert's down product (routed + beta * product).
++template <int Mode>
++__global__ __launch_bounds__(kTileThreads) void fp8_a8_gemm_ampere_tiled_kernel(Fp8A8Gemm g, void* out,
++                                                                                 const float* beta,
++                                                                                 const float* routed) {
++    constexpr int kRowsPerOut = (Mode == 2) ? 2 : 1;
++    const int out_rows = (Mode == 2) ? (g.rows >> 1) : g.rows;
++
++    __shared__ __align__(16) __nv_bfloat16 As[kTileTokens][kPitch];              // [token][k]
++    __shared__ __align__(16) __nv_bfloat16 Bs[kRowsPerOut][kTileRows][kPitch];   // [sub][row][k]
++
++    const int tid = threadIdx.x;
++    const int t0 = blockIdx.y * kTileTokens;
++    const int r0 = blockIdx.x * kTileRows;
++
++    float acc[kRowsPerOut][kTokensPerThread][kRowsPerThread];
++#pragma unroll
++    for (int sub = 0; sub < kRowsPerOut; ++sub)
++#pragma unroll
++        for (int q = 0; q < kTokensPerThread; ++q)
++#pragma unroll
++            for (int p = 0; p < kRowsPerThread; ++p) acc[sub][q][p] = 0.0f;
++
++    for (int k0 = 0; k0 < g.k; k0 += kTileK) {
++        __syncthreads();   // the previous stage's readers are done with the shared tiles
++        // stage A: the activations of the block's tokens, converted once
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            const int id = tid + i * kTileThreads;
++            const int tl = id >> 2, ch = id & 3;
++            const int64_t t = (int64_t) t0 + tl;
++            uint4 v = make_uint4(0, 0, 0, 0);
++            if (t < g.tokens) v = *reinterpret_cast<const uint4*>(g.x + t * g.k + k0 + ch * 16);
++            uint4 o0, o1;
++            cvt16_e4m3_to_bf16(v, o0, o1);
++            *reinterpret_cast<uint4*>(&As[tl][ch * 16]) = o0;
++            *reinterpret_cast<uint4*>(&As[tl][ch * 16 + 8]) = o1;
++        }
++        // stage B: the weight rows of the block's output rows, converted once
++#pragma unroll
++        for (int sub = 0; sub < kRowsPerOut; ++sub) {
++#pragma unroll
++            for (int i = 0; i < (kRowsPerOut == 1 ? 1 : 1); ++i) {
++                const int id = tid + i * kTileThreads;
++                const int rl = id >> 2, ch = id & 3;
++                const int64_t r = (int64_t) r0 + rl;
++                uint4 v = make_uint4(0, 0, 0, 0);
++                // the SwiGLU mode's up rows follow the gate rows, past the block's output rows
++                if (r < out_rows) {
++                    const int64_t row = (Mode == 2 && sub == 1) ? r + out_rows : r;
++                    v = *reinterpret_cast<const uint4*>(g.w + row * g.k + k0 + ch * 16);
++                }
++                uint4 o0, o1;
++                cvt16_e4m3_to_bf16(v, o0, o1);
++                *reinterpret_cast<uint4*>(&Bs[sub][rl][ch * 16]) = o0;
++                *reinterpret_cast<uint4*>(&Bs[sub][rl][ch * 16 + 8]) = o1;
++            }
++        }
++        __syncthreads();   // the tiles are complete before anyone reads them
++
++        const int tb = tid >> 4;   // the thread's token group
++        const int rb = tid & 15;   // the thread's row group
++#pragma unroll
++        for (int kk = 0; kk < kTileK; kk += 4) {
++            float a[kTokensPerThread][4];
++            float b[kRowsPerOut][kRowsPerThread][4];
++#pragma unroll
++            for (int q = 0; q < kTokensPerThread; ++q) ld4_bf16(&As[tb + q * 16][kk], a[q]);
++#pragma unroll
++            for (int sub = 0; sub < kRowsPerOut; ++sub)
++#pragma unroll
++                for (int q = 0; q < kRowsPerThread; ++q) ld4_bf16(&Bs[sub][rb + q * 16][kk], b[sub][q]);
++#pragma unroll
++            for (int sub = 0; sub < kRowsPerOut; ++sub)
++#pragma unroll
++                for (int q = 0; q < kTokensPerThread; ++q)
++#pragma unroll
++                    for (int p = 0; p < kRowsPerThread; ++p)
++#pragma unroll
++                        for (int e = 0; e < 4; ++e) acc[sub][q][p] = fmaf(a[q][e], b[sub][p][e], acc[sub][q][p]);
++        }
++    }
++
++#pragma unroll
++    for (int q = 0; q < kTokensPerThread; ++q) {
++        const int64_t t = (int64_t) t0 + (tid >> 4) + q * 16;
++        if (t >= g.tokens) continue;
++        const float xs = g.x_scales[t];
++#pragma unroll
++        for (int p = 0; p < kRowsPerThread; ++p) {
++            const int64_t r = (int64_t) r0 + (tid & 15) + p * 16;
++            if (r >= out_rows) continue;
++            if constexpr (Mode == 2) {
++                const float wg = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&g.w_scales[r]));
++                const float wu = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&g.w_scales[r + out_rows]));
++                const float gv = acc[0][q][p] * (xs * wg);
++                const float uv = acc[1][q][p] * (xs * wu);
++                const float silu = gv / (1.0f + expf(-gv));
++                reinterpret_cast<__nv_bfloat16*>(out)[(std::size_t) t * out_rows + r] = __float2bfloat16(silu * uv);
++            } else {
++                const float ws = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&g.w_scales[r]));
++                const float val = acc[0][q][p] * (xs * ws);
++                const std::size_t idx = (std::size_t) t * g.rows + r;
++                if constexpr (Mode == 0) {
++                    reinterpret_cast<__nv_bfloat16*>(out)[idx] = __float2bfloat16(val);
++                } else if constexpr (Mode == 1) {
++                    reinterpret_cast<float*>(out)[idx] = val;
++                } else if constexpr (Mode == 3) {
++                    const float base = routed ? routed[idx] : 0.0f;
++                    reinterpret_cast<float*>(out)[idx] = base + beta[t] * val;
++                }
++            }
++        }
++    }
++}
++
++// ---- launchers ------------------------------------------------------------------------------------------------
++// The tiled schedule: a block covers kTileTokens tokens by kTileRows output rows.
++template <int Mode>
++void launch_ampere_fp8_gemm_tiled(const Fp8A8Gemm& g, void* out, void* stream, const float* beta = nullptr,
++                                  const float* routed = nullptr) {
++    if (g.tokens <= 0 || g.rows <= 0) return;
++    const int out_rows = (Mode == 2) ? (g.rows >> 1) : g.rows;
++    const dim3 grid((out_rows + kTileRows - 1) / kTileRows, (g.tokens + kTileTokens - 1) / kTileTokens);
++    fp8_a8_gemm_ampere_tiled_kernel<Mode>
++        <<<grid, kTileThreads, 0, (cudaStream_t) stream>>>(g, out, beta, routed);
++}
++
++}  // namespace basalt::kernels::fp8_ampere
+diff --git a/include/basalt/kernels/fp8_ampere/gr_up_mix.cuh b/include/basalt/kernels/fp8_ampere/gr_up_mix.cuh
+new file mode 100644
+--- /dev/null
++++ b/include/basalt/kernels/fp8_ampere/gr_up_mix.cuh
+@@ -0,0 +1,188 @@
++// Adapted from jRodCt, Basalt-Ampere PR #3, b8c80cf309b61d8650eaabdce3af5b4c16240233 (MIT).
++// include/basalt/kernels/fp8_ampere/gr_up_mix.cuh - the sm_86 (Ampere) hyper-connection up product and mix.
++//
++// sm_86 has no FP8 tensor cores and no hardware E4M3->float conversion (the F2FP family is sm_89+), so the
++// plain path converts every code in software, ~14 instructions each, and it did that once per element per
++// (token, row) pair: one token per block meant the weight was read, and converted, again for every token.
++// This kernel stages the weight tile once per block and reuses it across the block's tokens, so each weight
++// element is converted once per block instead of once per token.
++//
++// The arithmetic is the one gr_up_mix_f8_ampere_kernel computes, unchanged:
++//
++//     for each stream c:  g_c = (lq[t] . wq[c*N + d]) * ls[t] * ws[c*N + d]
++//                         x_c = R[t*D + c*N + d] * rs[t*HC + c] * w_norm[c*N + d]
++//     out[t][d] = ( sum_c x_c * sigm(g_c) ) / HC
++//
++// The accumulator is per (token, column, stream) and lives in a register for the whole k loop, so a token's
++// output does not depend on how many tokens the call carried or on the token's position in the call.
++//
++// This is an optional comparison against our existing FP16 Tensor Core path.
++#pragma once
++
++#include <cuda_bf16.h>
++#include <cuda_fp8.h>
++#include <cuda_runtime.h>
++
++#include <cstdint>
++
++namespace basalt::kernels::fp8_ampere {
++
++// ---- the tile -------------------------------------------------------------------------------------------------
++// A block covers kMixTokens tokens and kMixCols columns d, all HC streams.  The weight tile is HC * kMixCols
++// rows of LR bytes; the activation tile is kMixTokens rows of LR bytes.  Both are staged one k-chunk at a
++// time, in BF16.
++constexpr int kMixTokens = 64;   // tokens a block covers
++constexpr int kMixCols = 32;     // columns d a block covers
++constexpr int kMixK = 64;        // bytes of k a stage covers
++constexpr int kMixThreads = 256;
++// The shared row pitch, in bf16 elements, must be a multiple of 8 so a 16-byte store lands aligned
++// (kMixPitch * 2 = 144 bytes, a multiple of 16).
++constexpr int kMixPitch = kMixK + 8;
++// A warp takes the block's 32 columns; the 8 warps split the block's tokens.
++constexpr int kMixTokPerThread = kMixTokens / (kMixThreads / 32);
++
++// 16 E4M3 codes -> 16 BF16, packed low half first.  __bfloat16_as_ushort is the bit-preserving conversion:
++// assigning __float2bfloat16 to a uint16_t converts by value and yields denormals.
++__device__ __forceinline__ void mix_cvt16_e4m3_to_bf16(const uint4& v, uint4& o0, uint4& o1) {
++    const std::uint8_t* b = reinterpret_cast<const std::uint8_t*>(&v);
++    alignas(4) uint16_t t[16];
++#pragma unroll
++    for (int i = 0; i < 16; ++i)
++        t[i] = __bfloat16_as_ushort(__float2bfloat16(float(*reinterpret_cast<const __nv_fp8_e4m3*>(&b[i]))));
++    o0 = make_uint4(*reinterpret_cast<const uint32_t*>(&t[0]), *reinterpret_cast<const uint32_t*>(&t[2]),
++                    *reinterpret_cast<const uint32_t*>(&t[4]), *reinterpret_cast<const uint32_t*>(&t[6]));
++    o1 = make_uint4(*reinterpret_cast<const uint32_t*>(&t[8]), *reinterpret_cast<const uint32_t*>(&t[10]),
++                    *reinterpret_cast<const uint32_t*>(&t[12]), *reinterpret_cast<const uint32_t*>(&t[14]));
++}
++
++// The output images: the BF16 and the FP16 rows of the mix, the same rounding the model's own path uses.
++__device__ __forceinline__ uint16_t mix_bf16(float f) {
++    uint32_t u = __float_as_uint(f);
++    u += 0x7fffu + ((u >> 16) & 1u);
++    return (uint16_t) (u >> 16);
++}
++__device__ __forceinline__ uint16_t mix_fp16(float f) { return __half_as_ushort(__float2half_rn(f)); }
++__device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
++
++// ---- the tiled product and mix --------------------------------------------------------------------------------
++// N, HC, LR and D are the model's shape; the kernel is instantiated once per shape (the .inc includes this
++// header inside the shape's namespace).
++template <int N, int HC, int LR, int D>
++__global__ __launch_bounds__(kMixThreads) void gr_up_mix_f8_ampere_tiled_kernel(
++    const uint8_t* __restrict__ lq, const float* __restrict__ ls, const uint8_t* __restrict__ wq,
++    const uint16_t* __restrict__ ws, const uint16_t* __restrict__ R, const float* __restrict__ rs,
++    const float* __restrict__ w_norm, float* __restrict__ mixed, uint16_t* __restrict__ mixed16,
++    uint16_t* __restrict__ mixed_h, int64_t T) {
++    // The shared tiles: the weight rows of the block's columns (HC * kMixCols rows) and the activations of
++    // the block's tokens (kMixTokens rows), both in BF16, staged one k-chunk at a time.
++    __shared__ __align__(16) __nv_bfloat16 Xs[kMixTokens][kMixPitch];    // [token][k]
++    __shared__ __align__(16) __nv_bfloat16 Ws[HC * kMixCols][kMixPitch]; // [c * kMixCols + col][k]
++
++    const int tid = threadIdx.x;
++    const int64_t t0 = (int64_t) blockIdx.y * kMixTokens;
++    const int d0 = (int) blockIdx.x * kMixCols;
++    const int col = tid & 31;          // the thread's column d
++    const int tgroup = tid >> 5;       // the thread's token group
++
++    // The gate accumulator per (stream, token of the thread).
++    float acc[HC][kMixTokPerThread];
++#pragma unroll
++    for (int c = 0; c < HC; ++c)
++#pragma unroll
++        for (int q = 0; q < kMixTokPerThread; ++q) acc[c][q] = 0.0f;
++
++    for (int k0 = 0; k0 < LR; k0 += kMixK) {
++        __syncthreads();   // the previous stage's readers are done with the shared tiles
++        // stage the activations: kMixTokens rows of kMixK bytes, converted once
++        {
++            const int row = tid >> 2, ch = tid & 3;
++            const int64_t t = t0 + row;
++            uint4 v = make_uint4(0, 0, 0, 0);
++            if (t < T) v = *reinterpret_cast<const uint4*>(lq + t * LR + k0 + ch * 16);
++            uint4 o0, o1;
++            mix_cvt16_e4m3_to_bf16(v, o0, o1);
++            *reinterpret_cast<uint4*>(&Xs[row][ch * 16]) = o0;
++            *reinterpret_cast<uint4*>(&Xs[row][ch * 16 + 8]) = o1;
++        }
++        // stage the weights: HC * kMixCols rows of kMixK bytes, converted once
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            const int id = tid + i * kMixThreads;
++            const int row = id >> 2, ch = id & 3;
++            const int c = row / kMixCols, cl = row % kMixCols;
++            uint4 v = make_uint4(0, 0, 0, 0);
++            if (d0 + cl < N)
++                v = *reinterpret_cast<const uint4*>(wq + ((int64_t) c * N + d0 + cl) * LR + k0 + ch * 16);
++            uint4 o0, o1;
++            mix_cvt16_e4m3_to_bf16(v, o0, o1);
++            *reinterpret_cast<uint4*>(&Ws[row][ch * 16]) = o0;
++            *reinterpret_cast<uint4*>(&Ws[row][ch * 16 + 8]) = o1;
++        }
++        __syncthreads();   // the tiles are complete before anyone reads them
++
++        // The product: the thread's column d and its tokens, over the stage's k values.  Each k value is a
++        // separate product: the sum of the products, not the product of the sums.
++#pragma unroll
++        for (int kk = 0; kk < kMixK; kk += 4) {
++            float x[kMixTokPerThread][4];
++#pragma unroll
++            for (int q = 0; q < kMixTokPerThread; ++q) {
++                const uint2 raw = *reinterpret_cast<const uint2*>(&Xs[tgroup * kMixTokPerThread + q][kk]);
++                const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
++                const float2 x0 = __bfloat1622float2(h[0]);
++                const float2 x1 = __bfloat1622float2(h[1]);
++                x[q][0] = x0.x; x[q][1] = x0.y; x[q][2] = x1.x; x[q][3] = x1.y;
++            }
++#pragma unroll
++            for (int c = 0; c < HC; ++c) {
++                const uint2 raw = *reinterpret_cast<const uint2*>(&Ws[c * kMixCols + col][kk]);
++                const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
++                const float2 w0 = __bfloat1622float2(h[0]);
++                const float2 w1 = __bfloat1622float2(h[1]);
++                const float w[4] = {w0.x, w0.y, w1.x, w1.y};
++#pragma unroll
++                for (int q = 0; q < kMixTokPerThread; ++q)
++#pragma unroll
++                    for (int e = 0; e < 4; ++e) acc[c][q] = fmaf(x[q][e], w[e], acc[c][q]);
++            }
++        }
++    }
++
++    // The mix: the gate's sigmoid, the residual rows and the per-stream scales.
++    const int d = d0 + col;
++    if (d >= N) return;
++#pragma unroll
++    for (int q = 0; q < kMixTokPerThread; ++q) {
++        const int64_t t = t0 + tgroup * kMixTokPerThread + q;
++        if (t >= T) continue;
++        const float sa = ls[t];
++        float s = 0.0f;
++#pragma unroll
++        for (int c = 0; c < HC; ++c) {
++            const int64_t row = (int64_t) c * N + d;
++            const float sw = __uint_as_float((uint32_t) ws[row] << 16);
++            const float g = acc[c][q] * sa * sw;
++            const float rv = __uint_as_float((uint32_t) R[t * D + row] << 16);
++            const float x = rv * rs[t * HC + c] * w_norm[row];
++            s = fmaf(x, sigm(g), s);
++        }
++        s /= (float) HC;
++        const int64_t idx = t * N + d;
++        if (mixed) mixed[idx] = s;
++        if (mixed16) mixed16[idx] = mix_bf16(s);
++        if (mixed_h) mixed_h[idx] = mix_fp16(s);
++    }
++}
++
++// ---- launchers ------------------------------------------------------------------------------------------------
++template <int N, int HC, int LR, int D>
++void launch_gr_up_mix_f8_ampere_tiled(const uint8_t* lq, const float* ls, const uint8_t* wq, const uint16_t* ws,
++                                       const uint16_t* R, const float* rs, const float* w_norm, float* mixed,
++                                       uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
++    if (T <= 0) return;
++    const dim3 grid((N + kMixCols - 1) / kMixCols, (unsigned) ((T + kMixTokens - 1) / kMixTokens));
++    gr_up_mix_f8_ampere_tiled_kernel<N, HC, LR, D>
++        <<<grid, kMixThreads, 0, (cudaStream_t) stream>>>(lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T);
++}
++
++}  // namespace basalt::kernels::fp8_ampere
+diff --git a/include/basalt/kernels/gdn_window.hpp b/include/basalt/kernels/gdn_window.hpp
+--- a/include/basalt/kernels/gdn_window.hpp
++++ b/include/basalt/kernels/gdn_window.hpp
+@@ -92,8 +92,10 @@
+ /// most kDecMaxT).  Every output is the segment's own dec_gdn_rec's, bitwise.  With `dst` (one entry per entry of
+ /// `rows`): `rows` lists the segments' first rows only, and each segment's qkv channels, h, gate and beta go to
+ /// dst[k] + {off_c, off_c, off_hv, off_hv} instead of a.h / a.gate / a.beta at its window rows.
++/// For compact first-row tables, pass the total token count n_tok explicitly on SM86.
++/// For full row tables n_tok=0 means n_rows.
+ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, void* stream,
+-                     const SegDst* dst = nullptr, size_t off_c = 0, size_t off_hv = 0);
++                     const SegDst* dst = nullptr, size_t off_c = 0, size_t off_hv = 0, int n_tok = 0);
+ /// dec_gdn_rec_seg in three launches, the same bits, on the gates dec_gdn_gates wrote for the window's n_tok rows
+ /// (`gates`): every segment's conv, q/k L2 norm and h (once per channel), its recurrence (dec_gdn_rec_split's sums, no
+ /// clusters, so several segments run in one wave), then dec_gdn_rec_norm over those rows.  a.o: the raw output, laid out
+diff --git a/include/basalt/models/qwen4exp/kernels/native_ple_postops.hpp b/include/basalt/models/qwen4exp/kernels/native_ple_postops.hpp
+--- a/include/basalt/models/qwen4exp/kernels/native_ple_postops.hpp
++++ b/include/basalt/models/qwen4exp/kernels/native_ple_postops.hpp
+@@ -37,6 +37,13 @@
+ void native_ple_postops_batch(const float* key, float* hidden, const float* value, float* history, const PleWeights& w,
+                               float* query_norm, float* gate, int T, void* stream);
+ 
++// A3B prefill: same FP32 norm/gate/conv/history arithmetic, with
++// BF16 hidden loads and one final BF16 store. Eliminates full-chunk
++// in-place widen/narrow and preserves the existing rounding boundary.
++void native_ple_postops_batch_bf16(const float* key,uint16_t* hidden,const float* value,
++                                   float* history,const PleWeights& w,float* query_norm,
++                                   float* gate,int T,void* stream);
++
+ /// A verify window's PLE after its projections, T rows in two launches: per row, element for element, native_gr_post's
+ /// pending write into the hidden rows, native_ple_postops, the history advance and a copy of the advanced history.
+ struct PleWindowArgs {
+diff --git a/include/basalt/models/qwen4exp/kernels/ple_dev.hpp b/include/basalt/models/qwen4exp/kernels/ple_dev.hpp
+--- a/include/basalt/models/qwen4exp/kernels/ple_dev.hpp
++++ b/include/basalt/models/qwen4exp/kernels/ple_dev.hpp
+@@ -30,4 +30,10 @@
+ /// predecessors are prev2 (oldest first) followed by tokens[0 .. t).
+ void ple_dev_gather(const PleDev& d, const int32_t* tokens, const int32_t* prev2, int T, float* out, void* stream);
+ 
++// Mapped compact IQ4_NL [T][16][72 bytes] to FP32 [T][2048].
++// Called only after the existing host-row publication fence; no allocation.
++void ple_compact_iq4_a3b(const uint8_t* raw,int T,float* out,void* stream);
++// Device-local prompt rows, no eight-row verifier restriction.
++void ple_compact_iq4_prefill(const uint8_t* raw,int T,float* out,void* stream);
++
+ }  // namespace basalt::kernels
+diff --git a/include/basalt/models/qwen4exp/prefill/gemm.hpp b/include/basalt/models/qwen4exp/prefill/gemm.hpp
+--- a/include/basalt/models/qwen4exp/prefill/gemm.hpp
++++ b/include/basalt/models/qwen4exp/prefill/gemm.hpp
+@@ -70,7 +70,7 @@
+     /// W given as native GGUF blocks of `ggml_type`, X in FP16: Q8_0 through `q8_multi`, any other type dequantized
+     /// to FP16 in the scratch against X.
+     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
+-                int64_t ldy = 0, float beta = 0.0f);
++                int64_t ldy = 0, float beta = 0.0f, bool immutable_weights = false);
+ 
+     /// The caller-owned FP32 buffer `native_bf16` runs its products in (`elems` floats), for a pack that holds its dense
+     /// projections as native GGUF blocks.
+@@ -79,7 +79,13 @@
+     /// theirs) at row stride ldy (0: N): W dequantized once, the tokens run against it as many at a time as the bound
+     /// buffer holds; a token's rows do not depend on how many share the product.
+     void native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y, int64_t T, int64_t N, int64_t K,
+-                     int64_t ldy = 0);
++                     int64_t ldy = 0, bool immutable_weights = false);
++
++    // A3B native QKV+Z, one larger FP16 GEMM into the existing FP32
++    // temporary followed by one scatter/narrow. May change FP32 rounding
++    // because cuBLAS chooses by matrix shape. False before enqueue only.
++    bool native_gdn_pair(const uint16_t* X,int type,const void* Wq,const void* Wz,
++                         uint16_t* Yq,uint16_t* Yz,int64_t T,int64_t K,int64_t Q,int64_t Z);
+ 
+     /// One Q8_0 output of `q8_multi`: ggml blocks [N][K / 32], Y rows ldy apart (0: N), FP32 or (StoreBF16) BF16.
+     struct Q8Out {
+@@ -117,6 +123,9 @@
+     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
+     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
+ 
++    bool set_dequant_side(uint16_t* scratch, std::string& err);
++    void release_dequant_side();
++
+     uint16_t* scratch() const { return scratch_; }
+     int64_t scratch_elems() const { return scratch_elems_; }
+     void* stream() const { return stream_; }
+@@ -125,6 +134,13 @@
+     /// Y = op(W)^T . X in cuBLAS's column-major view, W and X of `type` (CUDA_R_16BF or CUDA_R_16F).
+     void product(int type, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                  float beta, const char* what);
++
++    uint16_t* dequant_side(int type, const void* weights, int64_t N, int64_t K, bool immutable);
++    void dequant_side_done();
++    uint16_t* side_scratch_ = nullptr;
++    void* side_stream_ = nullptr;
++    void* side_ready_ = nullptr;
++    void* side_free_ = nullptr;
+ 
+     float* nat_ = nullptr;        ///< native_bf16's FP32 products (bind_native)
+     int64_t nat_elems_ = 0;
+diff --git a/include/basalt/models/qwen4exp/prefill/prefill.hpp b/include/basalt/models/qwen4exp/prefill/prefill.hpp
+--- a/include/basalt/models/qwen4exp/prefill/prefill.hpp
++++ b/include/basalt/models/qwen4exp/prefill/prefill.hpp
+@@ -111,6 +111,7 @@
+     /// at most this: the largest chunk `auto` reads when experts stream from RAM stays streamed.
+     static constexpr int64_t kStreamAllMinCap = 16384;
+     static void set_stream_all_min(int64_t tokens);
++    static int64_t stream_all_min_tokens();
+ 
+     /// The streamed ring's depth for the layouts made from now on (`relayout`, `bytes_needed`, `ring_slots_for`); at
+     /// most the one `init` laid out.  A shallower ring takes fewer of the lent cache slots.
+diff --git a/src/kernels/cuda/fp8_gemm.cu b/src/kernels/cuda/fp8_gemm.cu
+--- a/src/kernels/cuda/fp8_gemm.cu
++++ b/src/kernels/cuda/fp8_gemm.cu
+@@ -1,3 +1,99 @@
++// SM86 reference path for row-scaled E4M3. Keeps the public API and graph-capture
++// semantics; no allocation or hardware FP8/TMA instructions. Optimize after parity.
++#if BASALT_CUDA_CC == 86
++#include "basalt/kernels/fp8_gemm.hpp"
++#include "basalt/kernels/fp8_ampere/fp8_gemm.cuh"
++#include "basalt/log.hpp"
++#include <cuda_runtime.h>
++#include <cuda_fp16.h>
++#include <cuda_bf16.h>
++#include <cuda_fp8.h>
++#include <cstdlib>
++#include <type_traits>
++
++namespace basalt::kernels {
++namespace {
++__device__ __forceinline__ float fp8_value(unsigned char c) {
++    return __half2float(__ushort_as_half(__nv_cvt_fp8_to_halfraw(c, __NV_E4M3).x));
++}
++__device__ __forceinline__ float sum_warp(float v) {
++    for (int d=16; d>0; d>>=1) v += __shfl_down_sync(0xffffffffu,v,d);
++    return v;
++}
++template<class In> __device__ __forceinline__ float load(In x) {
++    if constexpr (std::is_same_v<In,float>) return x;
++    else return __bfloat162float(x);
++}
++template<class In> __global__ void quantize(const In* x, int k, unsigned char* codes, float* scales) {
++    __shared__ float maxima[8];
++    __shared__ float scale;
++    const int t=blockIdx.x, tid=threadIdx.x, lane=tid&31;
++    const size_t base=size_t(t)*k;
++    float m=0;
++    for(int j=tid;j<k;j+=256) m=fmaxf(m,fabsf(load(x[base+j])));
++    for(int d=16;d>0;d>>=1) m=fmaxf(m,__shfl_down_sync(0xffffffffu,m,d));
++    if(lane==0) maxima[tid/32]=m;
++    __syncthreads();
++    if(tid==0){m=0;for(int j=0;j<8;++j)m=fmaxf(m,maxima[j]);scale=m/448.0f;scales[t]=scale;}
++    __syncthreads();
++    const float inv=scale>0?1.0f/scale:0.0f;
++    for(int j=tid;j<k;j+=256) codes[base+j]=__nv_cvt_float_to_fp8(load(x[base+j])*inv,__NV_SATFINITE,__NV_E4M3);
++}
++// A warp computes a dot product. Mode 1 combines gate/up, mode 2 adds the routed sum.
++template<class Out,int Mode> __global__ void product(Fp8A8Gemm g,Out* out,const float* beta,const float* routed) {
++    const int width=Mode==1?g.rows/2:g.rows;
++    const size_t i=size_t(blockIdx.x)*4+(threadIdx.x>>5);
++    if(i>=size_t(g.tokens)*width)return;
++    const int t=int(i/width), row=int(i%width), lane=threadIdx.x&31;
++    const auto* x=g.x+size_t(t)*g.k;
++    const auto* w=g.w+size_t(row)*g.k;
++    const auto* ws=reinterpret_cast<const __nv_bfloat16*>(g.w_scales);
++    float v=0,u=0;
++    for(int k=lane;k<g.k;k+=32){
++        const float a=fp8_value(x[k]);
++        v=fmaf(a,fp8_value(w[k]),v);
++        if constexpr(Mode==1)u=fmaf(a,fp8_value(w[size_t(width)*g.k+k]),u);
++    }
++    v=sum_warp(v);
++    if constexpr(Mode==1)u=sum_warp(u);
++    if(lane==0){
++        v*=g.x_scales[t]*__bfloat162float(ws[row]);
++        if constexpr(Mode==1){u*=g.x_scales[t]*__bfloat162float(ws[row+width]);v=v/(1.0f+expf(-v))*u;}
++        if constexpr(Mode==2)v=(routed?routed[i]:0.0f)+beta[t]*v;
++        if constexpr(std::is_same_v<Out,float>)out[i]=v;
++        else out[i]=__float2bfloat16_rn(v);
++    }
++}
++void check_cuda(){const auto e=cudaGetLastError();if(e!=cudaSuccess){basalt::log::error("basalt","SM86 FP8 reference: %s",cudaGetErrorString(e));std::abort();}}
++template<class Out,int Mode> void launch(const Fp8A8Gemm& g,Out* y,void* stream,const float* beta=nullptr,const float* routed=nullptr){
++    if(!g.x||!g.w||!g.x_scales||!g.w_scales||g.k<=0||g.rows<=0||g.tokens<=0){basalt::log::error("basalt","SM86 FP8 reference: invalid operands");std::abort();}
++    // Fixed process-level choice: no token-width switch (would change reduction order).
++    static const bool tiled = [] { const char* e = std::getenv("BASALT_SM86_A8_TILED"); return e && e[0]=='1' && e[1]=='\0'; }();
++    const bool aligned = ((reinterpret_cast<uintptr_t>(g.x) | reinterpret_cast<uintptr_t>(g.w)) & 15u) == 0;
++    if (tiled && aligned && g.k % 64 == 0 && (Mode != 1 || g.rows % 2 == 0) &&
++        g.tokens <= 65535 * fp8_ampere::kTileTokens) {
++        constexpr int TileMode = Mode==1 ? 2 : Mode==2 ? 3 : std::is_same_v<Out,float> ? 1 : 0;
++        fp8_ampere::launch_ampere_fp8_gemm_tiled<TileMode>(g, y, stream, beta, routed);
++        check_cuda();
++        return;
++    }
++    const size_t n=size_t(g.tokens)*(Mode==1?g.rows/2:g.rows);
++    product<Out,Mode><<<unsigned((n+3)/4),128,0,(cudaStream_t)stream>>>(g,y,beta,routed);
++    check_cuda();
++}
++}
++void fp8_a8_quantize_bf16(const uint16_t* x,int k,int tokens,uint8_t* codes,float* scales,void* stream){
++    quantize<<<tokens,256,0,(cudaStream_t)stream>>>(reinterpret_cast<const __nv_bfloat16*>(x),k,codes,scales);check_cuda();
++}
++void fp8_a8_quantize_f32(const float* x,int k,int tokens,uint8_t* codes,float* scales,void* stream){
++    quantize<<<tokens,256,0,(cudaStream_t)stream>>>(x,k,codes,scales);check_cuda();
++}
++void fp8_a8_gemm_bf16(const Fp8A8Gemm& g,uint16_t* y,void* stream){launch<__nv_bfloat16,0>(g,reinterpret_cast<__nv_bfloat16*>(y),stream);}
++void fp8_a8_gemm_f32(const Fp8A8Gemm& g,float* y,void* stream){launch<float,0>(g,y,stream);}
++void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g,uint16_t* y,void* stream){launch<__nv_bfloat16,1>(g,reinterpret_cast<__nv_bfloat16*>(y),stream);}
++void fp8_a8_shared_down_f32(const Fp8A8Gemm& g,const float* beta,const float* routed,float* y,void* stream){launch<float,2>(g,y,stream,beta,routed);}
++}
++#else
+ // src/kernels/cuda/fp8_gemm.cu - see include/basalt/kernels/fp8_gemm.hpp.  NInfer's row-scaled A8 TMA GEMM and its
+ // activation quantizer (ninfer src/ops/linear/kernels/fp8/fp8_a8.cu, fp8_a8_tma_mma.cuh; Apache-2.0).
+ #include "basalt/log.hpp"
+@@ -429,3 +525,5 @@
+ }
+ 
+ }  // namespace basalt::kernels
++
++#endif
+diff --git a/src/models/qwen4exp/decode/verify/sm86_ple_compact.hpp b/src/models/qwen4exp/decode/verify/sm86_ple_compact.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/models/qwen4exp/decode/verify/sm86_ple_compact.hpp
+@@ -0,0 +1,18 @@
++#pragma once
++#include "basalt/core/diag.hpp"
++#include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
++namespace basalt::core::verify_detail {
++inline bool compact_ple_on(const basalt::kernels::PleTable* table) {
++#if BASALT_CUDA_CC == 86
++    return table && basalt::core::exp_flag("sm86_ple_compact",0)==1 &&
++           table->compact_iq4_ready();
++#else
++    (void)table;return false;
++#endif
++}
++inline bool gather_verify_ple(basalt::kernels::PleTable* table,const uint32_t* rows,
++    int T,float* host,bool compact,std::string& err) {
++    return compact ? table->gather_compact_iq4(rows,(size_t)T,reinterpret_cast<uint8_t*>(host),err)
++                   : table->gather_batch(rows,(size_t)T,host,err);
++}
++}
+diff --git a/src/models/qwen4exp/kernels/hc_fp8_mix.cu b/src/models/qwen4exp/kernels/hc_fp8_mix.cu
+--- a/src/models/qwen4exp/kernels/hc_fp8_mix.cu
++++ b/src/models/qwen4exp/kernels/hc_fp8_mix.cu
+@@ -19,6 +19,200 @@
+ // the block output are FP32 rows (the block output may be the routed experts' combine, formed here), the injection
+ // coefficients are carried raw (gate 2 sigmoid(inj / 4) applied where read), the norm gain is the FP32 (1 + w), the
+ // normalized rows the epilogues read are a BF16 copy the combine writes, and the mixed rows are FP32.
++// SM86 reference HC: preserve BF16 normalization, segmented E4M3 activations,
++// row scales, latent E4M3 quantization and FP32 accumulation without TMA.
++#if BASALT_CUDA_CC == 86
++#include "basalt/log.hpp"
++#include "basalt/kernels/native_mmvq.hpp"
++#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
++#include "hc_fp8_mix_internal.hpp"
++#include <cuda_runtime.h>
++#include <cuda_fp16.h>
++#include <cuda_bf16.h>
++#include <cuda_fp8.h>
++#include <cstdlib>
++#include <mutex>
++#include <unordered_map>
++
++namespace basalt::kernels {
++namespace {
++constexpr int H=2048, D=8192, LR=256, PARTS=16, PK=D/PARTS;
++struct Copy { const uint8_t* codes; const uint16_t* scales; };
++std::mutex mu;
++std::unordered_map<const void*, Copy> copies;
++struct Work {
++    __nv_bfloat16* xn;
++    uint8_t* q;
++    float* ds;
++    float* lo;
++    uint8_t* lq;
++    float* ls;
++};
++std::unordered_map<int, void*> bench;
++constexpr size_t work_bytes(int t) {
++    return size_t(t)*(D*2 + D + PARTS*4 + LR*4 + LR + 4);
++}
++Work work(void* mem,int t) {
++    auto* p=static_cast<uint8_t*>(mem);
++    Work w{};
++    w.xn=reinterpret_cast<__nv_bfloat16*>(p); p+=size_t(t)*D*2;
++    w.q=p; p+=size_t(t)*D;
++    w.ds=reinterpret_cast<float*>(p); p+=size_t(t)*PARTS*4;
++    w.lo=reinterpret_cast<float*>(p); p+=size_t(t)*LR*4;
++    w.lq=p; p+=size_t(t)*LR;
++    w.ls=reinterpret_cast<float*>(p);
++    return w;
++}
++void ck(cudaError_t e) {
++    if(e!=cudaSuccess) { basalt::log::error("basalt","SM86 HC FP8: %s",cudaGetErrorString(e)); std::abort(); }
++}
++__device__ float sig(float x) { return 1.f/(1.f+expf(-x)); }
++__device__ float bf(uint16_t x) { return __uint_as_float(uint32_t(x)<<16); }
++__device__ float e4(uint8_t x) { return __half2float(__ushort_as_half(__nv_cvt_fp8_to_halfraw(x,__NV_E4M3).x)); }
++__device__ float sumw(float x) { for(int i=16;i;i>>=1)x+=__shfl_down_sync(0xffffffffu,x,i);return x; }
++__device__ float maxw(float x) { for(int i=16;i;i>>=1)x=fmaxf(x,__shfl_down_sync(0xffffffffu,x,i));return x; }
++__device__ float blocksum(float x) {
++    __shared__ float part[8]; const int lane=threadIdx.x&31, warp=threadIdx.x>>5;
++    x=sumw(x); if(lane==0)part[warp]=x; __syncthreads();
++    if(warp==0){x=lane<8?part[lane]:0.f;x=sumw(x);if(lane==0)part[0]=x;}
++    __syncthreads(); return part[0];
++}
++__device__ float blockmax(float x) {
++    __shared__ float part[8]; const int lane=threadIdx.x&31, warp=threadIdx.x>>5;
++    x=maxw(x); if(lane==0)part[warp]=x; __syncthreads();
++    if(warp==0){x=lane<8?part[lane]:0.f;x=maxw(x);if(lane==0)part[0]=x;}
++    __syncthreads(); return part[0];
++}
++__global__ void norm(HcFusedArgs a,Work w) {
++    const int t=blockIdx.x/4,c=blockIdx.x%4,l=threadIdx.x,base=t*D+c*H;
++    float v[8],ss=0;
++    for(int i=0;i<8;i++){
++        const int d=l+i*256;
++        float z=a.R[base+d];
++        if(a.apply){
++            float b=0;
++            if(a.c_parts){
++                b=a.c_parts[(size_t)t*a.c_k*H+d]*a.c_w[t*a.c_k];
++                for(int j=1;j<a.c_k;j++) b=fmaf(a.c_parts[((size_t)t*a.c_k+j)*H+d],a.c_w[t*a.c_k+j],b);
++                if(a.c_shared)b+=a.c_shared[t*H+d];
++            }else b=a.bo_prev[t*H+d];
++            z=fmaf(b,2.f*sig(a.inj_prev[t*4+c]*.25f),z);
++        }
++        v[i]=z;ss+=z*z;
++        a.R_out[base+d]=z;
++    }
++    const float inv=rsqrtf(blocksum(ss)/H+a.eps);
++    for(int i=0;i<8;i++){
++        const int d=l+i*256;
++        w.xn[base+d]=__float2bfloat16_rn(v[i]*inv*a.w_norm[c*H+d]);
++    }
++}
++__global__ void encode_down(Work w) {
++    const int part=blockIdx.x%PARTS,t=blockIdx.x/PARTS,i=threadIdx.x,base=t*D+part*PK;
++    float x=__bfloat162float(w.xn[base+i]),y=__bfloat162float(w.xn[base+i+256]);
++    const float s=blockmax(fmaxf(fabsf(x),fabsf(y)))/448.f;
++    if(i==0)w.ds[t*PARTS+part]=s;
++    const float inv=s>0.f?1.f/s:0.f;
++    w.q[base+i]=__nv_cvt_float_to_fp8(x*inv,__NV_SATFINITE,__NV_E4M3);
++    w.q[base+i+256]=__nv_cvt_float_to_fp8(y*inv,__NV_SATFINITE,__NV_E4M3);
++}
++__global__ void down(Work w,Copy c) {
++    const int t=blockIdx.y,r=blockIdx.x,lane=threadIdx.x&31,warp=threadIdx.x>>5;
++    __shared__ float part[PARTS];
++    for(int j=warp;j<PARTS;j+=8){
++        float v=0;
++        for(int k=lane;k<PK;k+=32){
++            int i=j*PK+k;
++            v=fmaf(e4(w.q[t*D+i]),e4(c.codes[r*D+i]),v);
++        }
++        v=sumw(v);if(lane==0)part[j]=v;
++    }
++    __syncthreads();
++    if(threadIdx.x==0){
++        float v=0;
++        for(int j=0;j<PARTS;j++)v=fmaf(part[j],w.ds[t*PARTS+j],v);
++        v*=bf(c.scales[r])*.25f;
++        w.lo[t*LR+r]=v*sig(v);
++    }
++}
++__global__ void inject(HcFusedArgs a,Work w) {
++    const int t=blockIdx.y,r=blockIdx.x;
++    float v=0;
++    for(int k=threadIdx.x;k<D;k+=256)v=fmaf(__bfloat162float(w.xn[t*D+k]),bf(a.w_inject[r*D+k]),v);
++    v=blocksum(v);if(threadIdx.x==0)a.inject_out[t*4+r]=v;
++}
++__global__ void encode_up(Work w) {
++    const int t=blockIdx.x,i=threadIdx.x;
++    const float v=w.lo[t*LR+i],s=blockmax(fabsf(v))/448.f;
++    if(i==0)w.ls[t]=s;
++    w.lq[t*LR+i]=__nv_cvt_float_to_fp8(s>0.f?v/s:0.f,__NV_SATFINITE,__NV_E4M3);
++}
++__global__ void up(HcFusedArgs a,Work w,Copy c) {
++    const int t=blockIdx.y,d=blockIdx.x,lane=threadIdx.x&31,stream=threadIdx.x>>5;
++    const int r=stream*H+d;
++    float v=0;
++    for(int k=lane;k<LR;k+=32)v=fmaf(e4(w.lq[t*LR+k]),e4(c.codes[r*LR+k]),v);
++    v=sumw(v);
++    __shared__ float part[4];
++    if(lane==0)part[stream]=__bfloat162float(w.xn[t*D+r])*sig(v*w.ls[t]*bf(c.scales[r]));
++    __syncthreads();
++    if(threadIdx.x==0)a.mixed[t*H+d]=((part[0]+part[1])+part[2]+part[3])*.25f;
++}
++bool lookup(const HcFusedArgs& a,Copy& d,Copy& u) {
++    std::lock_guard<std::mutex> l(mu);
++    auto di=copies.find(a.w_down),ui=copies.find(a.w_up);
++    if(di==copies.end()||ui==copies.end())return false;
++    d=di->second;u=ui->second;
++    if(a.T<1||a.T>512||a.n_embd!=H||!a.R||!a.R_out||!a.w_norm||!a.mixed||
++       (a.apply&&(!a.inj_prev||(!a.bo_prev&&(!a.c_parts||!a.c_w||a.c_k<1))))||
++       (a.w_inject&&!a.inject_out)||a.w_router||a.pub_ctr||a.xq_sh||a.w_gate_sh) {
++        basalt::log::error("basalt","SM86 HC FP8: invalid or unsupported arguments");std::abort();
++    }
++    return true;
++}
++void launch_down(const HcFusedArgs& a,Work w,Copy d,cudaStream_t s) {
++    norm<<<a.T*4,256,0,s>>>(a,w);
++    encode_down<<<a.T*PARTS,256,0,s>>>(w);
++    down<<<dim3(LR,a.T),256,0,s>>>(w,d);
++    if(a.w_inject)inject<<<dim3(4,a.T),256,0,s>>>(a,w);
++    encode_up<<<a.T,256,0,s>>>(w);
++    ck(cudaGetLastError());
++}
++void launch_up(const HcFusedArgs& a,Work w,Copy u,cudaStream_t s) {
++    up<<<dim3(H,a.T),128,0,s>>>(a,w,u);
++    if(a.xq)native_quantize_q8_1(a.mixed,a.xq,a.n_embd,a.T,s);
++    ck(cudaGetLastError());
++}
++}
++void hc_fp8_mix_register(const void* w,const uint8_t* codes,const uint16_t* scales) {
++    std::lock_guard<std::mutex> l(mu);
++    copies[w]={codes,scales};
++}
++bool hc_fp8_mix_has(const void* w) {std::lock_guard<std::mutex> l(mu);return copies.count(w)!=0;}
++bool hc_fp8_mix_read(const HcFusedArgs& a,void* stream) {
++    Copy d{},u{};if(!lookup(a,d,u))return false;
++    auto s=(cudaStream_t)stream;void* p=nullptr;
++    ck(cudaMallocAsync(&p,work_bytes(a.T),s));
++    Work w=work(p,a.T);launch_down(a,w,d,s);launch_up(a,w,u,s);
++    ck(cudaFreeAsync(p,s));return true;
++}
++namespace hc_fp8_mix_internal {
++bool read_on(const HcFusedArgs& a,Route,void* s) {return hc_fp8_mix_read(a,s);}
++bool stream_kernel(const HcFusedArgs& a,bool is_up,void* stream) {
++    Copy d{},u{};if(!lookup(a,d,u)||a.T>kStreamKernelColumns)return false;
++    int dev=0;ck(cudaGetDevice(&dev));void* p=nullptr;
++    {
++        std::lock_guard<std::mutex> l(mu);void*& b=bench[dev];
++        if(!b)ck(cudaMalloc(&b,work_bytes(kStreamKernelColumns)));
++        p=b;
++    }
++    auto s=(cudaStream_t)stream;Work w=work(p,a.T);
++    if(is_up)launch_up(a,w,u,s);else launch_down(a,w,d,s);
++    return true;
++}
++}
++}
++#else
+ #include "basalt/log.hpp"
+ #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
+ #include "basalt/kernels/native_mmvq.hpp"
+@@ -1499,3 +1693,5 @@
+ }  // namespace hc_fp8_mix_internal
+ 
+ }  // namespace basalt::kernels
++
++#endif // BASALT_CUDA_CC == 86
+diff --git a/src/models/qwen4exp/kernels/hc_fused.cu b/src/models/qwen4exp/kernels/hc_fused.cu
+--- a/src/models/qwen4exp/kernels/hc_fused.cu
++++ b/src/models/qwen4exp/kernels/hc_fused.cu
+@@ -3,6 +3,375 @@
+ // Built WITHOUT fast math, like fused_gr.cu, so the hc arithmetic below is fused_gr.cu's expressions compiled the
+ // same way.  The router part reproduces kernels built WITH fast math (the MMVF GEMV and the native top-10): those
+ // operations are spelled out as the flush-to-zero PTX instructions that build emits.
++// The reference SM86 path uses separate ordered kernels instead of the
++// persistent TMA/PDL implementation. The model's existing unfused dispatch
++// remains preferred, and the 8-bit weight registry is kept unchanged.
++#if BASALT_CUDA_CC == 86 && !defined(FZ_DEV_ONLY)
++#include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
++#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
++#include "basalt/models/qwen4exp/kernels/native_router.hpp"
++#include "basalt/kernels/bf16_gemv.hpp"
++#include "basalt/kernels/native_mmvq.hpp"
++#include "basalt/log.hpp"
++#include <cuda_runtime.h>
++#include <cuda_fp16.h>
++#include <cuda_bf16.h>
++#include <algorithm>
++#include <cstdlib>
++#include <mutex>
++#include <unordered_map>
++namespace basalt::kernels {
++#ifdef HC_FUSED_VARIANT
++bool hc_fused_supported_a3b() { return false; }
++void hc_fused_set_debug_a3b(unsigned long long*) {}
++void hc_fused_read_a3b(const HcFusedArgs& a,void* stream) { hc_fused_read(a,stream); }
++#else
++namespace {
++constexpr int G8=32;
++#ifndef HC_FUSED_READ
++// 8-bit copies: q = round(w / s) in [-127, 127], s = f16(absmax / 127) per G8 consecutive values of a row; a row's
++// `gpr` scales start every `srow` f16 (a multiple of 8: 16-byte aligned runs).  `err` (optional): the sums of w^2
++// and of the error^2.
++__global__ void hc8_quant_kernel(const uint16_t* w, int64_t groups, int gpr, int srow, int8_t* q, uint16_t* sc,
++                                 double* err) {
++    const int64_t gi = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    double e[2] = {0.0, 0.0};
++    if (gi < groups) {
++        float x[G8], amax = 0.0f;
++        for (int i = 0; i < G8; ++i) {
++            x[i] = __uint_as_float((uint32_t) w[gi * G8 + i] << 16);
++            amax = fmaxf(amax, fabsf(x[i]));
++        }
++        const __half h = __float2half_rn(amax / 127.0f);
++        const float s = __half2float(h);
++        sc[gi / gpr * srow + gi % gpr] = __half_as_ushort(h);
++        for (int i = 0; i < G8; ++i) {
++            const float v = s > 0.0f ? fminf(fmaxf(rintf(x[i] / s), -127.0f), 127.0f) : 0.0f;
++            q[gi * G8 + i] = (int8_t) v;
++            e[0] += (double) x[i] * x[i];
++            e[1] += (double) (v * s - x[i]) * (v * s - x[i]);
++        }
++    }
++    if (err != nullptr)
++        for (int k = 0; k < 2; ++k) {
++            double v = e[k];
++            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
++            if ((threadIdx.x & 31) == 0) atomicAdd(&err[k], v);
++        }
++}
++struct Hc8Copy {
++    int8_t* q = nullptr;   // then the scales, in the same allocation
++    uint16_t* s = nullptr;
++    size_t bytes = 0;
++    int rows = 0, cols = 0, srow = 0;
++    bool owned = false;    // keyed by q itself: no bf16 matrix behind it
++};
++std::mutex g_hc8_mu;
++std::unordered_map<const void*, Hc8Copy> g_hc8;
++size_t g_hc8_bytes = 0;
++
++// The copies are carved out of large allocations: one cudaMalloc per matrix rounds each up to the allocator's
++// granularity, which costs a fraction of a MiB per matrix.  Offsets stay 256-byte aligned, as separate allocations are.
++// Copies are never returned, so a chunk is never freed.
++cudaError_t hc8_alloc(void** out, size_t bytes) {
++    constexpr size_t kChunk = (size_t) 32 << 20, kAlign = 256;
++    static char* bases[16] = {};
++    static size_t lefts[16] = {};
++    int dev = 0;
++    cudaGetDevice(&dev);
++    if (dev < 0 || dev >= 16) return cudaMalloc(out, bytes);
++    char*& base = bases[dev];
++    size_t& left = lefts[dev];
++    bytes = (bytes + kAlign - 1) / kAlign * kAlign;
++    if (bytes > left) {
++        if (bytes > kChunk / 2) return cudaMalloc(out, bytes);
++        void* p = nullptr;
++        const cudaError_t e = cudaMalloc(&p, kChunk);
++        if (e != cudaSuccess) return e;
++        base = (char*) p;
++        left = kChunk;
++    }
++    *out = base;
++    base += bytes;
++    left -= bytes;
++    return cudaSuccess;
++}
++
++// the copy of the bf16 matrix w (device memory of the current card); false when there is no VRAM for it
++bool hc8_make(const uint16_t* w, int rows, int cols, Hc8Copy& c) {
++    const int64_t n = (int64_t) rows * cols, groups = n / G8;
++    const int gpr = cols / G8, srow = (gpr + 7) & ~7;
++    c.bytes = (size_t) n + (size_t) rows * srow * 2;
++    c.rows = rows;
++    c.cols = cols;
++    c.srow = srow;
++    if (hc8_alloc((void**) &c.q, c.bytes) != cudaSuccess) {
++        cudaGetLastError();
++        basalt::log::error("basalt hc8", "no VRAM for an 8-bit copy (%zu bytes)", c.bytes);
++        return false;
++    }
++    c.s = reinterpret_cast<uint16_t*>(c.q + n);
++    cudaMemset(c.s, 0, (size_t) rows * srow * 2);
++    hc8_quant_kernel<<<(unsigned) ((groups + 255) / 256), 256>>>(w, groups, gpr, srow, c.q, c.s, nullptr);
++    cudaDeviceSynchronize();
++    return true;
++}
++
++__global__ void hc8_dequant_bf16_kernel(const int8_t* q, const uint16_t* s, int cols, int srow, int64_t row0, int64_t n,
++                                        uint16_t* out) {
++    const int64_t i = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * 8;   // 8 values, one scale group
++    if (i >= n * cols) return;
++    const int64_t r = row0 + i / cols;
++    const int k = (int) (i % cols);
++    const float sc = __half2float(__ushort_as_half(s[r * srow + k / G8]));
++    const uint2 w = *reinterpret_cast<const uint2*>(q + r * cols + k);
++    uint16_t o[8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++        const int v = (int) (int8_t) ((j < 4 ? w.x : w.y) >> (8 * (j & 3)));
++        o[j] = __bfloat16_as_ushort(__float2bfloat16_rn((float) v * sc));
++    }
++    *reinterpret_cast<uint4*>(out + i) = *reinterpret_cast<const uint4*>(o);
++}
++
++#endif
++}  // namespace
++#ifndef HC_FUSED_READ
++
++bool hc8_enabled() { return true; }
++
++bool hc8_only() { return true; }
++
++void hc8_prepare(const uint16_t* w, int rows, int cols) {
++    if (w == nullptr || rows <= 0 || cols <= 0 || cols % G8 != 0) return;
++    std::lock_guard<std::mutex> lk(g_hc8_mu);
++    if (g_hc8.count(w)) return;
++    int dev = 0;
++    cudaPointerAttributes pa{};
++    cudaGetDevice(&dev);
++    if (cudaPointerGetAttributes(&pa, w) != cudaSuccess || pa.type != cudaMemoryTypeDevice || pa.device != dev) {
++        cudaGetLastError();
++        return;   // another card's matrix: its reads stay bf16
++    }
++    Hc8Copy c;
++    if (!hc8_make(w, rows, cols, c)) return;   // that read stays bf16
++    g_hc8[w] = c;
++    g_hc8_bytes += c.bytes;
++}
++
++const void* hc8_adopt(const uint16_t* w, int rows, int cols) {
++    if (w == nullptr || rows <= 0 || cols <= 0 || cols % G8 != 0) return nullptr;
++    std::lock_guard<std::mutex> lk(g_hc8_mu);
++    Hc8Copy c;
++    if (!hc8_make(w, rows, cols, c)) return nullptr;
++    c.owned = true;
++    g_hc8[c.q] = c;
++    g_hc8_bytes += c.bytes;
++    return c.q;
++}
++
++const void* hc8_register(const uint16_t* w, int rows, int cols, int8_t** q, uint16_t** s) {
++    *q = nullptr;
++    *s = nullptr;
++    if (rows <= 0 || cols <= 0 || cols % G8 != 0) return nullptr;
++    std::lock_guard<std::mutex> lk(g_hc8_mu);
++    if (w != nullptr && g_hc8.count(w)) return w;
++    const int64_t n = (int64_t) rows * cols;
++    Hc8Copy c;
++    c.rows = rows;
++    c.cols = cols;
++    c.srow = ((cols / G8) + 7) & ~7;
++    c.bytes = (size_t) n + (size_t) rows * c.srow * 2;
++    if (hc8_alloc((void**) &c.q, c.bytes) != cudaSuccess) {
++        cudaGetLastError();
++        basalt::log::error("basalt hc8", "no VRAM for an 8-bit copy (%zu bytes)", c.bytes);
++        return nullptr;
++    }
++    c.s = reinterpret_cast<uint16_t*>(c.q + n);
++    c.owned = w == nullptr;
++    const void* key = w != nullptr ? (const void*) w : (const void*) c.q;
++    g_hc8[key] = c;
++    g_hc8_bytes += c.bytes;
++    *q = c.q;
++    *s = c.s;
++    return key;
++}
++
++bool hc8_lookup(const void* w, const int8_t** q, const uint16_t** s, size_t* bytes) {
++    std::lock_guard<std::mutex> lk(g_hc8_mu);
++    const auto it = g_hc8.find(w);
++    if (it == g_hc8.end()) return false;
++    *q = it->second.q;
++    *s = it->second.s;
++    if (bytes != nullptr) *bytes = it->second.bytes;
++    return true;
++}
++
++bool hc8_view(const void* w, Hc8View& v) {
++    std::lock_guard<std::mutex> lk(g_hc8_mu);
++    const auto it = g_hc8.find(w);
++    if (it == g_hc8.end()) return false;
++    const Hc8Copy& c = it->second;
++    v.q = c.q; v.s = c.s; v.rows = c.rows; v.cols = c.cols; v.srow = c.srow; v.bytes = c.bytes; v.owned = c.owned;
++    return true;
++}
++
++void hc8_dequant_bf16(const Hc8View& v, int64_t row0, int64_t n, uint16_t* out, void* stream) {
++    if (n <= 0) return;
++    const int64_t units = n * v.cols / 8;
++    hc8_dequant_bf16_kernel<<<(unsigned) ((units + 255) / 256), 256, 0, (cudaStream_t) stream>>>(v.q, v.s, v.cols, v.srow,
++                                                                                              row0, n, out);
++}
++
++size_t hc8_bytes() {
++    std::lock_guard<std::mutex> lk(g_hc8_mu);
++    return g_hc8_bytes;
++}
++#endif
++
++namespace {
++void sm86_hc_check(cudaError_t e) {
++    if(e!=cudaSuccess) {basalt::log::error("basalt","SM86 HC: %s",cudaGetErrorString(e));std::abort();}
++}
++void sm86_hc_fail(const char* msg) {basalt::log::error("basalt","SM86 HC: %s",msg);std::abort();}
++struct HcWeight {
++    const uint16_t* bf16=nullptr;
++    const int8_t* q=nullptr;
++    const uint16_t* sc=nullptr;
++    const float* row_sc=nullptr;
++    int cols=0,srow=0;
++};
++HcWeight weight(const uint16_t* raw,const int8_t* q,const uint16_t* sc,const int8_t* row,int rows,int cols) {
++    HcWeight w{};w.cols=cols;
++    if(row){w.q=row;w.row_sc=reinterpret_cast<const float*>(row+(size_t)rows*cols);return w;}
++    if(q&&sc){w.q=q;w.sc=sc;w.srow=((cols/32+7)&~7);return w;}
++    Hc8View v;
++    if(hc8_view(raw,v)){
++        if(v.rows!=rows||v.cols!=cols)sm86_hc_fail("8-bit weight geometry mismatch");
++        w.q=v.q;w.sc=v.s;w.srow=v.srow;
++    }else w.bf16=raw;
++    if(!w.q&&!w.bf16)sm86_hc_fail("missing weight");
++    return w;
++}
++__device__ float hsig(float x){return 1.f/(1.f+expf(-x));}
++__device__ float hs(float x){for(int i=16;i;i>>=1)x+=__shfl_down_sync(0xffffffffu,x,i);return x;}
++__device__ float hload(HcWeight w,int r,int k) {
++    const size_t i=(size_t)r*w.cols+k;
++    if(w.row_sc)return (float)w.q[i]*w.row_sc[r];
++    if(w.q)return (float)w.q[i]*__half2float(__ushort_as_half(w.sc[(size_t)r*w.srow+k/32]));
++    return __uint_as_float((uint32_t)w.bf16[i]<<16);
++}
++__global__ void hnorm(HcFusedArgs a,float* xn,float* rs) {
++    const int t=blockIdx.x/4,c=blockIdx.x%4,N=a.n_embd,D=N*4,l=threadIdx.x;
++    const size_t base=(size_t)t*D+c*N;
++    float ss=0;
++    for(int k=l;k<N;k+=256){
++        float v=a.R[base+k];
++        if(a.apply){
++            float b=0;
++            if(a.c_parts){
++                b=a.c_parts[((size_t)t*a.c_k)*N+k]*a.c_w[t*a.c_k];
++                for(int j=1;j<a.c_k;j++)b=fmaf(a.c_parts[((size_t)t*a.c_k+j)*N+k],a.c_w[t*a.c_k+j],b);
++                if(a.c_shared)b+=a.c_shared[t*N+k];
++            }else b=a.bo_prev[t*N+k];
++            v=fmaf(b,2.f*hsig(a.inj_prev[t*4+c]*.25f),v);
++        }
++        a.R_out[base+k]=v;
++        ss+=v*v;
++    }
++    __shared__ float part[8],inv;
++    ss=hs(ss);
++    if((l&31)==0)part[l>>5]=ss;
++    __syncthreads();
++    if(l<32){ss=hs(l<8?part[l]:0.f);if(l==0){inv=rsqrtf(ss/N+a.eps);if(rs)rs[t*4+c]=inv;}}
++    __syncthreads();
++    for(int k=l;k<N;k+=256)xn[base+k]=a.R_out[base+k]*a.w_norm[c*N+k]*inv;
++}
++__global__ void hdot(const float* x,HcWeight w,float* y,int rows,bool silu) {
++    const int r=blockIdx.x*4+(threadIdx.x>>5),t=blockIdx.y,lane=threadIdx.x&31;
++    if(r>=rows)return;
++    float v=0;
++    for(int k=lane;k<w.cols;k+=32)v=fmaf(x[(size_t)t*w.cols+k],hload(w,r,k),v);
++    v=hs(v);
++    if(lane==0){if(silu){v*=.25f;v*=hsig(v);}y[(size_t)t*rows+r]=v;}
++}
++__global__ void hmix(const float* xn,const float* lo,HcWeight w,float* mixed,int n) {
++    const int d=blockIdx.x,t=blockIdx.y,c=threadIdx.x>>5,lane=threadIdx.x&31;
++    const int r=c*n+d;
++    float v=0;
++    for(int k=lane;k<w.cols;k+=32)v=fmaf(lo[(size_t)t*w.cols+k],hload(w,r,k),v);
++    v=hs(v);
++    __shared__ float vals[4];
++    if(lane==0)vals[c]=xn[(size_t)t*4*n+r]*hsig(v);
++    __syncthreads();
++    if(threadIdx.x==0)mixed[(size_t)t*n+d]=((vals[0]+vals[1])+vals[2]+vals[3])*.25f;
++}
++__global__ void sigmoid_rows(float* p,int n) {
++    int i=blockIdx.x*blockDim.x+threadIdx.x;
++    if(i<n)p[i]=hsig(p[i]);
++}
++}
++bool hc_fused_supported(){return false;} // no persistent TMA schedule on SM86
++bool hc_fused_q8_rows_ok(){return false;} // no early publication protocol
++unsigned hc_fused_pub_arrivals(){return 0;}
++void hc_fused_init(){}
++void hc_fused_set_debug(unsigned long long* dbg){
++    if(dbg)basalt::log::warn("basalt","SM86 HC: persistent CTA timing unavailable");
++}
++void hc_fused_read(const HcFusedArgs& a,void* stream){
++    if(hc_fp8_mix_has(a.w_down)){
++        if(!hc_fp8_mix_read(a,stream))sm86_hc_fail("FP8 copy unavailable");
++        return;
++    }
++    if(a.T<1||a.T>512||(a.n_embd!=2048&&a.n_embd!=2560)||!a.R||!a.R_out||!a.w_norm||!a.mixed||
++       (a.apply&&(!a.inj_prev||(!a.bo_prev&&(!a.c_parts||!a.c_w||a.c_k<1))))||
++       (a.apply&&a.inj_prev==a.inject_out)||(a.w_inject&&!a.inject_out)||
++       a.pub_ctr||(a.w_router&&(!a.logits||!a.ids||!a.weights||a.n_embd!=2560))||
++       (a.w_gate_sh&&!a.gate_sh)||((a.i8_down==nullptr)!=(a.i8_up==nullptr)))
++        sm86_hc_fail("invalid arguments or unavailable early publication");
++    const int N=a.n_embd,D=N*4,LR=N/8;
++    const HcWeight wd=weight(a.w_down,a.q_down,a.s_down,a.i8_down,LR,D);
++    const HcWeight wu=weight(a.w_up,a.q_up,a.s_up,a.i8_up,D,LR);
++    auto s=(cudaStream_t)stream;
++    float* mem=nullptr;
++    sm86_hc_check(cudaMallocAsync(&mem,(size_t)a.T*(D+LR)*sizeof(float),s));
++    float* xn=a.xn?a.xn:mem;
++    float* lo=a.lo?a.lo:mem+(size_t)a.T*D;
++    hnorm<<<a.T*4,256,0,s>>>(a,xn,a.rs);
++    hdot<<<dim3((LR+3)/4,a.T),128,0,s>>>(xn,wd,lo,LR,true);
++    if(a.w_inject){
++        HcWeight wi=weight(a.w_inject,a.q_inject,a.s_inject,nullptr,4,D);
++        hdot<<<dim3(1,a.T),128,0,s>>>(xn,wi,a.inject_out,4,false);
++    }
++    hmix<<<dim3(N,a.T),128,0,s>>>(xn,lo,wu,a.mixed,N);
++    if(a.xq)native_quantize_q8_1(a.mixed,a.xq,N,a.T,s);
++    if(a.xq_sh)native_quantize_q8_1(a.mixed,a.xq_sh,N,a.T,s);
++    if(a.w_router){
++        bf16_gemv_fp32_mmvf_multi(a.mixed,N,a.w_router,a.logits,512,N,512,a.T,s);
++        native_router_multi(a.logits,a.ids,a.weights,a.T,512,10,s);
++    }
++    if(a.w_gate_sh){
++        bf16_gemv_fp32_mmvf_multi(a.mixed,N,a.w_gate_sh,a.gate_sh,1,N,1,a.T,s);
++        sigmoid_rows<<<(a.T+127)/128,128,0,s>>>(a.gate_sh,a.T);
++    }
++    sm86_hc_check(cudaGetLastError());
++    sm86_hc_check(cudaFreeAsync(mem,s));
++}
++namespace {
++__global__ void hold_sms_kernel(volatile int* go,int* started) {
++    extern __shared__ char mem[];
++    if(threadIdx.x==0){mem[0]=0;atomicAdd(started,1);__threadfence_system();while(*go==0)__nanosleep(1000);}
++}
++}
++void hc_test_hold_sms(int k,int* go,int* started,void* stream){
++    constexpr int bytes=64*1024;
++    sm86_hc_check(cudaFuncSetAttribute(hold_sms_kernel,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes));
++    hold_sms_kernel<<<k,32,bytes,(cudaStream_t)stream>>>(go,started);
++    sm86_hc_check(cudaGetLastError());
++}
++#endif // HC_FUSED_VARIANT
++} // namespace basalt::kernels
++#else
+ #include "basalt/core/cuda_cc.hpp"
+ #include "basalt/core/device_copy.hpp"
+ #include "basalt/core/diag.hpp"
+@@ -2385,3 +2754,5 @@
+ 
+ #endif
+ }  // namespace basalt::kernels
++
++#endif // SM86 reference HC
+diff --git a/src/models/qwen4exp/kernels/native_ple_postops.cu b/src/models/qwen4exp/kernels/native_ple_postops.cu
+--- a/src/models/qwen4exp/kernels/native_ple_postops.cu
++++ b/src/models/qwen4exp/kernels/native_ple_postops.cu
+@@ -68,4 +68,9 @@
+     if (ple_wide()) ple_2560::native_ple_postops_batch(key, hidden, value, history, w, query_norm, gate, T, stream);
+     else ple_2048::native_ple_postops_batch(key, hidden, value, history, w, query_norm, gate, T, stream);
+ }
++void native_ple_postops_batch_bf16(const float* key,uint16_t* hidden,const float* value,float* history,
++                                   const PleWeights& w,float* query_norm,float* gate,int T,void* stream) {
++    if(ple_wide())throw std::invalid_argument("BF16 PLE batch requires 2048 hidden");
++    ple_2048::native_ple_postops_batch_bf16(key,hidden,value,history,w,query_norm,gate,T,stream);
++}
+ } // namespace basalt::kernels
+diff --git a/src/models/qwen4exp/kernels/native_ple_postops_body.inc b/src/models/qwen4exp/kernels/native_ple_postops_body.inc
+--- a/src/models/qwen4exp/kernels/native_ple_postops_body.inc
++++ b/src/models/qwen4exp/kernels/native_ple_postops_body.inc
+@@ -86,21 +86,29 @@
+ }
+ // the weighted RMS norms of key and hidden and gate_kernel in one pass: a block per (token, group) row; the normalized
+ // rows stay in shared memory (the gate reads them as gate_kernel's 512 threads would)
+-__global__ void __launch_bounds__(1024) gate_norm_kernel(const float* __restrict__ key, const float* __restrict__ hidden,
++__device__ __forceinline__ float ple_hidden_load(float v){return v;}
++__device__ __forceinline__ float ple_hidden_load(uint16_t v){return __uint_as_float((uint32_t)v<<16);}
++__device__ __forceinline__ void ple_hidden_store(float& dst,float v){dst=v;}
++__device__ __forceinline__ void ple_hidden_store(uint16_t& dst,float v) {
++    uint32_t u=__float_as_uint(v);
++    u+=0x7fffu+((u>>16)&1u);dst=(uint16_t)(u>>16);
++}
++template<class RT>
++__global__ void __launch_bounds__(1024) gate_norm_kernel(const float* __restrict__ key, const RT* __restrict__ hidden,
+                                                          const float* __restrict__ gamma_key,
+                                                          const float* __restrict__ gamma_query, float* __restrict__ gate,
+                                                          float scale_in) {
+     __shared__ float nk[N], nq[N], sums_k[32], sums_q[32], partials[32];
+     const size_t row_offset = size_t(blockIdx.x) * N;
+     const float* k = key + row_offset;
+-    const float* q = hidden + row_offset;
++    const RT* q = hidden + row_offset;
+     const float* gk = gamma_key + size_t(blockIdx.x % H) * N;
+     const float* gq = gamma_query + size_t(blockIdx.x % H) * N;
+     const float sk = rms_scale([&](int c) { return k[c]; }, sums_k);
+-    const float sq = rms_scale([&](int c) { return q[c]; }, sums_q);
++    const float sq = rms_scale([&](int c) { return ple_hidden_load(q[c]); }, sums_q);
+     for (int col = threadIdx.x; col < N; col += 1024) {
+         nk[col] = sk * k[col] * gk[col];
+-        nq[col] = sq * q[col] * gq[col];
++        nq[col] = sq * ple_hidden_load(q[col]) * gq[col];
+     }
+     __syncthreads();
+     float sum = 0;
+@@ -140,8 +148,9 @@
+     for (int col = threadIdx.x; col < N; col += 1024) output[row * N + col] = scale * __fmul_rn(v[col], g) * gm[col];
+ }
+ // the dilated conv (taps 9, 6, 3 tokens back and this one) and the residual; a tap before the chunk reads the history
++template<class RT>
+ __global__ void conv_residual_batch_kernel(const float* history, const float* normalized, const uint16_t* weights,
+-                                           float* hidden, const float* value, const float* gate, int T) {
++                                           RT* hidden, const float* value, const float* gate, int T) {
+     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+     if (i >= size_t(T) * D) return;
+     const int t = int(i / D), c = int(i % D);
+@@ -156,7 +165,7 @@
+         sum = k == 0 ? term : __fadd_rn(sum, term);
+     }
+     const float activation = sum / (1.0f + expf(-sum));
+-    hidden[i] = __fadd_rn(hidden[i], __fadd_rn(gated, activation));
++    ple_hidden_store(hidden[i],__fadd_rn(ple_hidden_load(hidden[i]), __fadd_rn(gated, activation)));
+ }
+ // the history after the chunk: the last nine normalized rows (older ones from the history when T < 9)
+ __global__ void history_batch_kernel(float* history, const float* normalized, int T) {
+@@ -394,17 +403,28 @@
+     launch_check();
+ }
+ 
+-void native_ple_postops_batch(const float* key, float* hidden, const float* value, float* history, const PleWeights& w,
++template<class RT>
++void native_ple_postops_batch_impl(const float* key, RT* hidden, const float* value, float* history, const PleWeights& w,
+                               float* query_norm, float* gate, int T, void* stream) {
+     if (!stream || T <= 0 || !key || !hidden || !value || !history || !query_norm || !gate)
+         throw std::invalid_argument("native PLE postops batch: null input or empty batch");
+     auto st = static_cast<cudaStream_t>(stream);
+     const unsigned rows = unsigned(T) * H;
+     const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
+-    gate_norm_kernel<<<rows, 1024, 0, st>>>(key, hidden, w.norm_key, w.norm_query, gate, 1.0f / std::sqrt(float(N)));
++    gate_norm_kernel<RT><<<rows, 1024, 0, st>>>(key, hidden, w.norm_key, w.norm_query, gate, 1.0f / std::sqrt(float(N)));
+     rms_gated_kernel<<<rows, 1024, 0, st>>>(value, gate, w.norm_conv, query_norm);
+-    conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, value, gate, T);
++    conv_residual_batch_kernel<RT><<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, value, gate, T);
+     history_batch_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, T);
+     launch_check();
+ }
++void native_ple_postops_batch(const float* key,float* hidden,const float* value,float* history,
++                              const PleWeights& w,float* query_norm,float* gate,int T,void* stream) {
++    native_ple_postops_batch_impl(key,hidden,value,history,w,query_norm,gate,T,stream);
++}
++#if PLE_N == 2048
++void native_ple_postops_batch_bf16(const float* key,uint16_t* hidden,const float* value,float* history,
++                                   const PleWeights& w,float* query_norm,float* gate,int T,void* stream) {
++    native_ple_postops_batch_impl(key,hidden,value,history,w,query_norm,gate,T,stream);
++}
++#endif
+ } // namespace PLE_NS
+diff --git a/src/models/qwen4exp/kernels/ple_dev.cu b/src/models/qwen4exp/kernels/ple_dev.cu
+--- a/src/models/qwen4exp/kernels/ple_dev.cu
++++ b/src/models/qwen4exp/kernels/ple_dev.cu
+@@ -181,4 +181,34 @@
+     if (e != cudaSuccess) throw std::runtime_error(std::string("ple_dev_gather: ") + cudaGetErrorString(e));
+ }
+ 
++
++namespace {
++// Load each 72-byte mapped row once into shared memory. The scale and
++// nibble arithmetic is the existing device PLE gather's arithmetic.
++__global__ void __launch_bounds__(128) ple_compact_iq4_kernel(
++    const uint8_t* __restrict__ raw,float* __restrict__ out) {
++    __shared__ uint8_t row[72];
++    const int r=blockIdx.x,i=threadIdx.x;
++    if(i<72)row[i]=((const volatile uint8_t*)raw)[(size_t)r*72+i];
++    __syncthreads();
++    const uint8_t* blk=row+(i/32)*18;
++    const int j=i%32;
++    const float sc=f32_from_f16((uint16_t)(blk[0]|(blk[1]<<8)));
++    const uint8_t q=blk[2+(j&15)];
++    out[(size_t)r*128+i]=__fmul_rn(sc,(float)kIq4NlDev[j<16?(q&15):(q>>4)]);
++}
++}
++void ple_compact_iq4_a3b(const uint8_t* raw,int T,float* out,void* stream) {
++    if(!raw||!out||T<1||T>8)throw std::invalid_argument("PLE compact: invalid window");
++    ple_compact_iq4_kernel<<<T*16,128,0,(cudaStream_t)stream>>>(raw,out);
++    const auto e=cudaGetLastError();
++    if(e!=cudaSuccess)throw std::runtime_error(std::string("PLE compact: ")+cudaGetErrorString(e));
++}
++
++void ple_compact_iq4_prefill(const uint8_t* raw,int T,float* out,void* stream) {
++    if(!raw||!out||T<1||T>65536)throw std::invalid_argument("PLE compact prompt: invalid rows");
++    ple_compact_iq4_kernel<<<T*16,128,0,(cudaStream_t)stream>>>(raw,out);
++    const auto e=cudaGetLastError();
++    if(e!=cudaSuccess)throw std::runtime_error(std::string("PLE compact prompt: ")+cudaGetErrorString(e));
++}
+ }  // namespace basalt::kernels
+diff --git a/src/models/qwen4exp/prefill/ahead.cpp b/src/models/qwen4exp/prefill/ahead.cpp
+--- a/src/models/qwen4exp/prefill/ahead.cpp
++++ b/src/models/qwen4exp/prefill/ahead.cpp
+@@ -33,7 +33,7 @@
+     std::vector<std::pair<int32_t, int32_t>> want;   // (-rows, expert)
+     for (int32_t e = 0; e < (int32_t) m.g->n_expert; ++e) {
+         const int32_t c = m.guess_rows[(size_t) e];
+-        if (c <= basalt::kernels::cpu::MAXT || m.host_res[(size_t) L * m.g->n_expert + e] >= 0) continue;
++        if (c <= (m.cpu_share_now > 0 ? prefill_cpu_share_nt() : basalt::kernels::cpu::MAXT) || m.host_res[(size_t) L * m.g->n_expert + e] >= 0) continue;
+         if (ppc && ppc->peer && ppc->peer->has(L, e)) continue;
+         if (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(L, e)) continue;
+         if (!m.src->pinned(L, e)) continue;
+diff --git a/src/models/qwen4exp/prefill/expert_mmq.cpp b/src/models/qwen4exp/prefill/expert_mmq.cpp
+--- a/src/models/qwen4exp/prefill/expert_mmq.cpp
++++ b/src/models/qwen4exp/prefill/expert_mmq.cpp
+@@ -1,3 +1,7 @@
++#if BASALT_CUDA_CC == 86
++#include "strata/kernels/q4s_expert.hpp"
++#include "basalt/core/diag.hpp"
++#endif
+ #include "experts.hpp"
+ #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+ #include "basalt/models/qwen4exp/decode/mtp.hpp"
+@@ -15,6 +19,14 @@
+ using namespace detail;
+ 
+ void Prefill::Run::Chunk::Experts::Group::prepare_products() {
++#if BASALT_CUDA_CC == 86
++    if(mmq_gt==150) {
++        strata::kernels::q4s_fwht128(m.mixed32(T,m.cs),m.q4s_xr,(int)T,(int)N,m.cs);
++        if(basalt::core::exp_flag("sm86_q4s_prefill_tc",0)==1)
++            strata::kernels::q4s_prefill_prep_x(m.q4s_xr,(int)T,(int)N,m.cs);
++        return;
++    }
++#endif
+     if (use_mmq || mx8_l) {
+         // the layer's activations as q8_1 rows in expert order, straight from `mixed`
+         if (mx8_l) {   // the activations as MXFP8, once per token: the gate/up product reads a row's token
+diff --git a/src/models/qwen4exp/prefill/expert_stream.cpp b/src/models/qwen4exp/prefill/expert_stream.cpp
+--- a/src/models/qwen4exp/prefill/expert_stream.cpp
++++ b/src/models/qwen4exp/prefill/expert_stream.cpp
+@@ -138,7 +138,7 @@
+             if (k < kend && seq[k].e == e) {
+                 const int sl = (int) (k % (size_t) m.ring);
+                 wait_issued(k);
+-                if (!group_gather) {
++                if (!group_gather || in_place) {
+                     cudaStreamWaitEvent(m.cs, m.copied[sl], 0);
+                 }
+                 if (!compute(j, m.stage_dev[sl], sl)) return false;
+diff --git a/src/models/qwen4exp/prefill/experts.cpp b/src/models/qwen4exp/prefill/experts.cpp
+--- a/src/models/qwen4exp/prefill/experts.cpp
++++ b/src/models/qwen4exp/prefill/experts.cpp
+@@ -1,3 +1,6 @@
++#include "basalt/kernels/q4s_bridge.hpp"
++#include <exception>
++#include "basalt/core/diag.hpp"
+ #include "experts.hpp"
+ #include "basalt/core/progress.hpp"
+ #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+@@ -36,6 +39,22 @@
+     if (!cpu_start()) return false;
+     prepare_products();
+     if (!peer_experts()) return false;
++#if BASALT_CUDA_CC == 86
++    // A native layer's expert codec is uniform by role. MMQ already uses
++    // grouped Tensor-Core products. Avoid a second HBM weight copy only
++    // when the entire streamed order is present (no release_to holes).
++    if(group_gather && !mx8_l && !fp4_l && N==2048 && FF==512 &&
++       m.ring>=2*MMQ_GROUP && order.size()==(size_t)m.g->n_expert &&
++       basalt::core::exp_flag("sm86_pf_mmq_inplace",0)==1 &&
++       mmq::read_past_bytes(mmq_gt,N)==0 &&
++       mmq::read_past_bytes(mmq_ut,N)==0 &&
++       mmq::read_past_bytes(mmq_dt,FF)==0 &&
++       lay.fmt[(size_t)l].tail==0) {
++        bool full=true;
++        for(size_t j=0;j<order.size();++j)full=full && order[j]==(int32_t)j;
++        if(full)in_place=true;
++    }
++#endif
+     if (!start_staging()) return false;
+     return walk();
+ }
+@@ -44,6 +63,22 @@
+ // expert) is released once the blob is read
+ bool Prefill::Run::Chunk::Experts::Group::compute(size_t j, const uint8_t* blob_dev, int slot) {
+     core::progress_beat();   // a layer is its experts: one landing is progress, so a drive-bound layer is not a stall
++#if BASALT_CUDA_CC == 86
++    if(mmq_gt==150) {
++        const int e=order[j];
++        const int64_t o0=m.off[(size_t)e],ne=m.cnt[(size_t)e];
++        if(!m.q4s_xr||!m.q4s_scratch||!m.q4s_plan||ne<1||ne>T) {
++            err="Q4S prompt: invalid grouped workspace";return false;
++        }
++        try {
++            basalt::kernels::q4s_prefill_single(blob_dev,m.src_dev+o0,(int)ne,m.q4s_xr,(int)T,
++                m.q4s_plan,m.q4s_scratch,m.Dm+o0*N,m.cs,
++                basalt::core::exp_flag("sm86_q4s_prefill_tc",0)==1);
++        } catch(const std::exception& e){err=e.what();return false;}
++        if(slot>=0){cudaEventRecord(m.used[slot],m.cs);m.used_of[slot]=slot;}
++        return true;
++    }
++#endif
+     if (mx8_l) return compute_mx8(j, blob_dev, slot);
+     if (fp4_l) return compute_fp4(j, blob_dev, slot);
+     if (use_mmq) return compute_mmq(j, blob_dev, slot);
+diff --git a/src/models/qwen4exp/prefill/experts.hpp b/src/models/qwen4exp/prefill/experts.hpp
+--- a/src/models/qwen4exp/prefill/experts.hpp
++++ b/src/models/qwen4exp/prefill/experts.hpp
+@@ -244,7 +244,7 @@
+     // The staged and resident walk's MMQ groups read their experts in place, through a table of matrix pointers
+     // (mmq::point_group), where no product reads a byte past a matrix's last row; a slot of the staging ring is given
+     // back after the group's down product.
+-    const bool in_place = use_mmq && !fp4_l && !stream_all && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax &&
++    bool in_place = use_mmq && !fp4_l && !stream_all && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax &&
+                           mmq::read_past_bytes(mmq_gt, N) == 0 && mmq::read_past_bytes(mmq_ut, N) == 0 &&
+                           mmq::read_past_bytes(mmq_dt, FF) == 0;
+     mmq::GatherGroup gg;
+diff --git a/src/models/qwen4exp/prefill/gdn.cpp b/src/models/qwen4exp/prefill/gdn.cpp
+--- a/src/models/qwen4exp/prefill/gdn.cpp
++++ b/src/models/qwen4exp/prefill/gdn.cpp
+@@ -1,3 +1,4 @@
++#include "basalt/core/diag.hpp"
+ #include "run.hpp"
+ #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+ #include "basalt/models/qwen4exp/decode/mtp.hpp"
+@@ -19,7 +20,12 @@
+     float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
+     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+     // qkv and z leave the product as BF16 rows (the int8 tensor cores' or, for native Q6_K blocks, the FP16 product's)
+-    if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_qkv.weight", wqkv, m.qkv}, {"attn_gate.weight", wg, m.z}},
++    const bool paired = g.native_dense && basalt::core::exp_flag("sm86_pf_gdn_pair",0)==1 &&
++        wqkv->native_data && wg->native_data && wqkv->native_type==wg->native_type &&
++        wqkv->ne0==wg->ne0 &&
++        m.gemm.native_gdn_pair(m.mixed_h,wqkv->native_type,wqkv->native_data,wg->native_data,
++                              m.qkv,m.z,T,wqkv->ne0,wqkv->ne1,wg->ne1);
++    if (!paired && !dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_qkv.weight", wqkv, m.qkv}, {"attn_gate.weight", wg, m.z}},
+                     err, i8::Epilogue::StoreBF16))
+         return false;
+     if (wa->i8 == nullptr && wb->i8 == nullptr && wa->kind == core::WeightKind::Bf16InF32 &&
+diff --git a/src/models/qwen4exp/prefill/gemm.cu b/src/models/qwen4exp/prefill/gemm.cu
+--- a/src/models/qwen4exp/prefill/gemm.cu
++++ b/src/models/qwen4exp/prefill/gemm.cu
+@@ -446,12 +446,67 @@
+ Gemm::~Gemm() {
+     ple_warm_gate().drain();
+     const core::OnDevice od(device_);
++    release_dequant_side();
+     if (handle_) cublasDestroy((cublasHandle_t) handle_);
+     if (lt_) cublasLtDestroy((cublasLtHandle_t) lt_);
+     if (!external_) {
+         if (scratch_) cudaFree(scratch_);
+         if (workspace_) cudaFree(workspace_);
+     }
++}
++
++void Gemm::release_dequant_side() {
++    if (side_stream_) cudaStreamSynchronize((cudaStream_t) side_stream_);
++    if (side_ready_) cudaEventDestroy((cudaEvent_t) side_ready_);
++    if (side_free_) cudaEventDestroy((cudaEvent_t) side_free_);
++    if (side_stream_) cudaStreamDestroy((cudaStream_t) side_stream_);
++    side_stream_ = side_ready_ = side_free_ = nullptr;
++    side_scratch_ = nullptr;
++}
++
++bool Gemm::set_dequant_side(uint16_t* scratch, std::string& err) {
++    // Rebinding follows synchronization of the main stream. Each prior side operation joined it.
++    if (!scratch) { release_dequant_side(); return true; }
++    if (!side_stream_) {
++        cudaStream_t st = nullptr;
++        cudaEvent_t ready = nullptr, free = nullptr;
++        cudaError_t e = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
++        if (e == cudaSuccess) e = cudaEventCreateWithFlags(&ready, cudaEventDisableTiming);
++        if (e == cudaSuccess) e = cudaEventCreateWithFlags(&free, cudaEventDisableTiming);
++        side_stream_ = st; side_ready_ = ready; side_free_ = free;
++        if (e != cudaSuccess) {
++            err = std::string("prefill: DEQUANT_SIDE: ") + cudaGetErrorString(e);
++            release_dequant_side();
++            return false;
++        }
++    }
++    side_scratch_ = scratch;
++    return true;
++}
++
++static void dequant_side_check(cudaError_t e) {
++    if (e != cudaSuccess) {
++        basalt::log::error("basalt", "prefill DEQUANT_SIDE: %s", cudaGetErrorString(e));
++        std::exit(1);
++    }
++}
++
++uint16_t* Gemm::dequant_side(int type, const void* weights, int64_t N, int64_t K, bool immutable) {
++    if (!immutable || !side_scratch_ || N <= 0 || K <= 0 || N > scratch_elems_ / K) return nullptr;
++    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
++    if (cudaStreamIsCapturing((cudaStream_t) stream_, &capture) != cudaSuccess ||
++        capture != cudaStreamCaptureStatusNone) return nullptr;
++    // The dedicated buffer is never shared with expert staging or i8 planes.
++    dequant_side_check(cudaStreamWaitEvent((cudaStream_t) side_stream_, (cudaEvent_t) side_free_, 0));
++    if (type == 30) bf16_to_f16(static_cast<const uint16_t*>(weights), side_scratch_, N*K, side_stream_);
++    else basalt::kernels::dequant_f16(type, weights, 0, N, K, side_scratch_, side_stream_);
++    dequant_side_check(cudaEventRecord((cudaEvent_t) side_ready_, (cudaStream_t) side_stream_));
++    dequant_side_check(cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_, 0));
++    return side_scratch_;
++}
++
++void Gemm::dequant_side_done() {
++    dequant_side_check(cudaEventRecord((cudaEvent_t) side_free_, (cudaStream_t) stream_));
+ }
+ 
+ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes,
+@@ -655,11 +710,16 @@
+ }
+ 
+ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
+-                  int64_t ldy, float beta) {
++                  int64_t ldy, float beta, bool immutable_weights) {
+     if (ldy <= 0) ldy = N;
+     if (ggml_type == kQ8_0) {   // the int8 tensor cores (q8_multi)
+         const Q8Out o{W_blocks, N, Y, ldy};
+         q8_multi(X, T, K, &o, 1, beta != 0.0f ? prefill::q8::Epilogue::Add : prefill::q8::Epilogue::Store);
++        return;
++    }
++    if (uint16_t* ds = dequant_side(ggml_type, W_blocks, N, K, immutable_weights)) {
++        f16(X, ds, Y, T, N, K, ldy, beta);
++        dequant_side_done();
+         return;
+     }
+     if (N * K > scratch_elems_) {
+@@ -668,12 +728,14 @@
+         if (rows <= 0) { basalt::log::error("basalt", "prefill gemm: scratch too small for K=%lld", (long long) K); std::exit(1); }
+         for (int64_t r0 = 0; r0 < N; r0 += rows) {
+             const int64_t n = (N - r0 < rows) ? N - r0 : rows;
+-            basalt::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
++            if (ggml_type == 30) bf16_to_f16(static_cast<const uint16_t*>(W_blocks) + r0 * K, scratch_, n * K, stream_);
++            else basalt::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
+             f16(X, scratch_, Y + r0, T, n, K, ldy, beta);
+         }
+         return;
+     }
+-    basalt::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
++    if (ggml_type == 30) bf16_to_f16(static_cast<const uint16_t*>(W_blocks), scratch_, N * K, stream_);
++    else basalt::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
+     f16(X, scratch_, Y, T, N, K, ldy, beta);
+ }
+ 
+@@ -756,6 +818,15 @@
+     const int64_t r = i / width, c = i % width;
+     dst[r * ldy + c] = __bfloat16_as_ushort(__float2bfloat16_rn(src[i]));
+ }
++__global__ void narrow_gdn_pair_kernel(const float* __restrict__ src,
++    uint16_t* __restrict__ q,uint16_t* __restrict__ z,int64_t T,int64_t Q,int64_t Z) {
++    const int64_t i=(int64_t)blockIdx.x*blockDim.x+threadIdx.x;
++    const int64_t width=Q+Z;
++    if(i>=T*width)return;
++    const int64_t r=i/width,c=i%width;
++    const uint16_t v=__bfloat16_as_ushort(__float2bfloat16_rn(src[i]));
++    if(c<Q)q[r*Q+c]=v;else z[r*Z+c-Q]=v;
++}
+ __global__ void bf16_to_f16_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ out, int64_t n) {
+     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+     if (i >= n) return;
+@@ -774,7 +845,7 @@
+ }  // namespace
+ 
+ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y, int64_t T, int64_t N, int64_t K,
+-                       int64_t ldy) {
++                       int64_t ldy, bool immutable_weights) {
+     if (T <= 0 || N <= 0) return;
+     if (ldy <= 0) ldy = N;
+     if (ggml_type == kQ8_0) {   // the int8 tensor cores (q8_multi), the BF16 rows written by the product itself
+@@ -789,16 +860,48 @@
+         basalt::log::error("basalt", "prefill gemm: no buffer for a native product of %lld x %lld", (long long) N, (long long) K);
+         std::exit(1);
+     }
++    uint16_t* ds = rows == N ? dequant_side(ggml_type, W_blocks, N, K, immutable_weights) : nullptr;
++    uint16_t* const weights_f16 = ds ? ds : scratch_;
+     for (int64_t r0 = 0; r0 < N; r0 += rows) {
+         const int64_t n = std::min<int64_t>(rows, N - r0);
+-        basalt::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
++        if (!ds) {
++        if (ggml_type == 30) bf16_to_f16(static_cast<const uint16_t*>(W_blocks) + r0 * K, scratch_, n * K, stream_);
++        else basalt::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
++        }
+         const int64_t tb = nat_elems_ / n;
+         for (int64_t t0 = 0; t0 < T; t0 += tb) {
+             const int64_t m = std::min<int64_t>(tb, T - t0);
+-            f16(X + t0 * K, scratch_, nat_, m, n, K, n);
++            f16(X + t0 * K, weights_f16, nat_, m, n, K, n);
+             narrow_bf16_kernel<<<blocks_of(m * n), 256, 0, (cudaStream_t) stream_>>>(nat_, Y + t0 * ldy + r0, m, n, ldy);
+         }
+     }
++    if (ds) dequant_side_done();
++}
++
++bool Gemm::native_gdn_pair(const uint16_t* X,int type,const void* Wq,const void* Wz,
++                           uint16_t* Yq,uint16_t* Yz,int64_t T,int64_t K,int64_t Q,int64_t Z) {
++#if BASALT_CUDA_CC == 86
++    if(!X||!Wq||!Wz||!Yq||!Yz||!scratch_||!nat_||T<32||
++       K!=2048||Q!=8192||Z!=4096||(type!=12&&type!=13&&type!=23)||
++       scratch_elems_<(Q+Z)*K||nat_elems_<(Q+Z)*32)return false;
++    basalt::kernels::dequant_f16(type,Wq,0,Q,K,scratch_,stream_);
++    basalt::kernels::dequant_f16(type,Wz,0,Z,K,scratch_+Q*K,stream_);
++    const int64_t tb=nat_elems_/(Q+Z);
++    for(int64_t t0=0;t0<T;t0+=tb) {
++        const int64_t m=std::min(tb,T-t0);
++        f16(X+t0*K,scratch_,nat_,m,Q+Z,K,Q+Z);
++        narrow_gdn_pair_kernel<<<blocks_of(m*(Q+Z)),256,0,(cudaStream_t)stream_>>>(
++            nat_,Yq+t0*Q,Yz+t0*Z,m,Q,Z);
++        const auto e=cudaGetLastError();
++        if(e!=cudaSuccess) {
++            basalt::log::error("basalt","prefill GDN pair: %s",cudaGetErrorString(e));
++            std::exit(1);
++        }
++    }
++    return true;
++#else
++    return false;
++#endif
+ }
+ 
+ void bf16_to_f16(const uint16_t* in, uint16_t* out, int64_t n, void* stream) {
+diff --git a/src/models/qwen4exp/prefill/inputs.cpp b/src/models/qwen4exp/prefill/inputs.cpp
+--- a/src/models/qwen4exp/prefill/inputs.cpp
++++ b/src/models/qwen4exp/prefill/inputs.cpp
+@@ -111,10 +111,12 @@
+     // ---- the PLE rows of the whole chunk, one batched SSD request on a thread (see ple_gather).  A later chunk's
+     // were read ahead during the previous chunk; the first chunk's are read beside layer 0 - they are needed from
+     // layer 1 on, and gathering them here first would leave the GPU idle for the whole read
+-    if (ple_on && !ple_next.valid())
++    if (ple_on && !ple_next.valid()) {
++        run.ple_completed[ple_buf].store(0, std::memory_order_relaxed);
+         ple_next = std::async(std::launch::async, [&run = run, c0 = c0, b = ple_buf] {
+             return run.ple_gather(c0, b, run.ple_next_err);
+         });
++    }
+     for (int64_t t = 0; t < T; ++t) { prev[0] = prev[1]; prev[1] = (int32_t) tokens[c0 + t]; }
+     for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+     return true;
+diff --git a/src/models/qwen4exp/prefill/kernels.cu b/src/models/qwen4exp/prefill/kernels.cu
+--- a/src/models/qwen4exp/prefill/kernels.cu
++++ b/src/models/qwen4exp/prefill/kernels.cu
+@@ -22,6 +22,9 @@
+ #include "basalt/prefill/moe_fp4.hpp"
+ 
+ #include "basalt/models/qwen4exp/shape.hpp"
++#if BASALT_CUDA_CC == 86
++#include "basalt/kernels/fp8_ampere/gr_up_mix.cuh"
++#endif
+ 
+ namespace basalt::prefill {
+ using models::qwen4exp::kFlash;
+diff --git a/src/models/qwen4exp/prefill/layout.cpp b/src/models/qwen4exp/prefill/layout.cpp
+--- a/src/models/qwen4exp/prefill/layout.cpp
++++ b/src/models/qwen4exp/prefill/layout.cpp
+@@ -1,3 +1,4 @@
++#include "sm86_ple_prefill.hpp"
+ #include "state.hpp"
+ #include "layout.hpp"
+ #include "basalt/prefill/i8_gemm.hpp"
+@@ -177,6 +178,7 @@
+         for (int64_t l = 0; l < layers; ++l) {
+             const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42, dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
+             const int ut = lay.native ? lay.fmt[(size_t) l].up_type : 42;
++            if(gt==150){p.q4s_any=true;p.fallback=true;continue;}
+             // a tile on every GPU for these shapes (gate+up: 1280 rows, or 640 each when their types differ; down: N
+             // rows), else the FP16 path
+             if (lay.native && gt == 46 && ut == 46 && dt == 46 && lay.fmt[(size_t) l].n_embd == N &&
+@@ -370,6 +372,11 @@
+     if (mp.fallback) a.take<uint16_t>(T * K * FF, ok);
+     a.take<float>(dm_floats(T, fp4_fused), ok); a.take<uint16_t>(T * SFF, ok);
+     a.take<uint16_t>(T * SFF, ok); a.take<uint16_t>(T * N, ok); a.take<float>(T, ok);
++    if(mp.q4s_any) {
++        a.take<float>(T*N,ok);
++        a.take<uint8_t>(al256(T*2*FF*4)+al256(T*FF*4),ok);
++        a.take<uint8_t>(256,ok);
++    }
+     if (mp.any || mp.mx8_any) {
+         a.take<uint8_t>(mb.xq, ok);
+         a.take<float>(mb.h, ok);
+@@ -477,6 +484,11 @@
+         m.Dm = c.take<float>(dm_floats(T, fp4_fz), ok);
+         m.sgate = c.take<uint16_t>(T * SFF, ok); m.sup = c.take<uint16_t>(T * SFF, ok);
+         m.shared = c.take<uint16_t>(T * N, ok); m.sg = c.take<float>(T, ok);
++        if(mp.q4s_any) {
++            m.q4s_xr=c.take<float>(T*N,ok);
++            m.q4s_scratch=c.take<uint8_t>(al256(T*2*FF*4)+al256(T*FF*4),ok);
++            m.q4s_plan=c.take<uint8_t>(256,ok);
++        }
+         if (mp.any || mp.mx8_any) {
+             m.Xq = c.take<uint8_t>(mb.xq, ok);
+             m.H = c.take<float>(mb.h, ok);
+@@ -501,7 +513,8 @@
+         m.stage_live[i] = false;                        // a new buffer: nothing of an earlier layout to wait for
+         m.used_of[i] = i;
+     }
+-    m.ple_emb = o.take<float>(T * N, ok);
++    m.ple_compact=compact_ple_prefill(g.n_embd,ss.ple.table);
++    m.ple_emb = reinterpret_cast<float*>(o.take<uint8_t>(ple_upload_bytes(T,N,m.ple_compact),ok));
+     m.ple_norm = o.take<float>((size_t) basalt::kernels::ple_hc_dim(), ok);
+     if (const auto& la = basalt::kernels::loop_adapter(); la.loaded()) {
+         m.loop_anchor = o.take<float>(T * D, ok);
+@@ -527,7 +540,8 @@
+         err = "prefill: relayout needs borrowed buffers and a chunk of at most " + std::to_string(m.T_max);
+         return false;
+     }
+-    if (cudaStreamSynchronize(m.cs) != cudaSuccess || cudaStreamSynchronize(m.copy) != cudaSuccess) {
++    if (cudaStreamSynchronize(m.cs) != cudaSuccess || cudaStreamSynchronize(m.copy) != cudaSuccess ||
++        (m.ple_copy && cudaStreamSynchronize(m.ple_copy) != cudaSuccess)) {
+         err = "prefill: relayout: the stream failed";
+         return false;
+     }
+@@ -538,7 +552,11 @@
+     o.owned = &m.owned;
+     uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
+     void* ws = o.take<uint8_t>(GEMM_WS, ok);
+-    if (ok) m.gemm.rebind(gs, GEMM_SCRATCH, ws, GEMM_WS);
++    uint16_t* ds = dequant_side_on(m.g->native_dense) ? o.take<uint16_t>((size_t) GEMM_SCRATCH, ok) : nullptr;
++    if (ok) {
++        m.gemm.rebind(gs, GEMM_SCRATCH, ws, GEMM_WS);
++        if (!m.gemm.set_dequant_side(ds, err)) return false;
++    }
+     if (!ok || !carve((size_t) chunk, &o)) {
+         err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";
+         return false;
+@@ -558,6 +576,7 @@
+ }
+ 
+ void Prefill::set_stream_all_min(int64_t tokens) { g_stream_all_min = tokens; }
++int64_t Prefill::stream_all_min_tokens() { return g_stream_all_min; }
+ void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
+ void Prefill::set_cpu_share(double share) { impl_->cpu_share_now = std::max(0.0, std::min(share, 1.0)); }
+ void Prefill::set_ring_depth(int slots) { g_ring_depth = std::max(STAGE + 1, std::min(slots, kPrefillRingDeep)); }
+@@ -575,6 +594,7 @@
+     o.count_only = true;
+     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
+     o.take<uint8_t>(GEMM_WS, ok);
++    if (dequant_side_on(g.native_dense)) o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
+     auto f = [&](size_t n) { o.take<float>(n, ok); };
+     // `carve`'s order, buffer for buffer: R, inj, the row scales, mixed, mixed_bf, mixed_h, bo, steps, the int8
+     // activations (the other hyper-connection rows live in the region).
+@@ -601,7 +621,7 @@
+         o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES, ok);
+     }
+     for (int i = 0; i < ring_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
+-    f(T * N);
++    o.take<uint8_t>(ple_upload_bytes(T,N,compact_ple_prefill(g.n_embd,ss.ple.table)),ok);
+     f((size_t) basalt::kernels::ple_hc_dim());
+     if (const auto& la = basalt::kernels::loop_adapter(); la.loaded()) {
+         f(T * D);
+@@ -634,6 +654,7 @@
+     o.owned = &m.owned;
+     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
+     o.take<uint8_t>(GEMM_WS, ok);
++    if (dequant_side_on(g.native_dense)) o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
+     ok = p.carve((size_t) chunk, &o) && ok;
+     // the hc read that ends a MoE half sums the combine's inputs while it writes the row scales and the normed rows'
+     // image: those must not alias them
+diff --git a/src/models/qwen4exp/prefill/layout.hpp b/src/models/qwen4exp/prefill/layout.hpp
+--- a/src/models/qwen4exp/prefill/layout.hpp
++++ b/src/models/qwen4exp/prefill/layout.hpp
+@@ -37,6 +37,10 @@
+     }
+ };
+ 
++inline bool dequant_side_on(bool native_dense) {
++    return BASALT_CUDA_CC == 86 && native_dense && basalt::core::exp_flag("sm86_dequant_side", 0) != 0;
++}
++
+ constexpr int64_t GEMM_SCRATCH = 32ll << 20;        // FP16 elements for the largest dequantized dense weight
+ constexpr size_t GEMM_WS = 32u << 20;               // cuBLAS workspace
+ 
+@@ -54,6 +58,7 @@
+ constexpr size_t MMQ_SCALES = (size_t) MMQ_GROUP * 16;
+ struct MmqPlan {
+     bool any = false, fallback = true;
++    bool q4s_any = false;
+     std::vector<char> layer;                   // per layer: MMQ
+     size_t gu_max = 0, d_max = 0;
+     // MXFP8 experts at N x FF (gate, up and down): the FP8 block-scaled tensor cores at every chunk size (expert_mx8.cpp)
+diff --git a/src/models/qwen4exp/prefill/lifecycle.cpp b/src/models/qwen4exp/prefill/lifecycle.cpp
+--- a/src/models/qwen4exp/prefill/lifecycle.cpp
++++ b/src/models/qwen4exp/prefill/lifecycle.cpp
+@@ -37,6 +37,8 @@
+     const core::OnDevice od(impl_->device);
+     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
+     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
++    if (impl_->ple_copy) cudaStreamSynchronize(impl_->ple_copy);
++    impl_->gemm.release_dequant_side();
+     if (impl_->cpu_s) cudaStreamSynchronize(impl_->cpu_s);
+     impl_->peer_stage.release();
+     impl_->stager.reset();
+@@ -51,6 +53,7 @@
+         if (impl_->ple_emb_host[b] && impl_->ple_pageable[b].empty()) cudaFreeHost(impl_->ple_emb_host[b]);
+         impl_->ple_emb_host[b] = nullptr;
+     }
++    if (impl_->ple_copy) { cudaStreamDestroy(impl_->ple_copy); impl_->ple_copy = nullptr; }
+     if (impl_->copy) { cudaStreamDestroy(impl_->copy); impl_->copy = nullptr; }
+     if (impl_->grp_host) { cudaFreeHost(impl_->grp_host); impl_->grp_host = impl_->grp_dev = nullptr; }
+     if (impl_->cpu_x) { cudaFreeHost(impl_->cpu_x); impl_->cpu_x = nullptr; impl_->cpu_x_n = 0; }
+@@ -157,6 +160,12 @@
+         if (!m.ple_go && cudaEventCreateWithFlags(&m.ple_go, cudaEventDisableTiming) != cudaSuccess) ok = false;
+         m.ple_rows[b].resize(T * basalt::kernels::PLE_N_HEADS);
+     }
++    if (stage_lb_ <= 1 && 1 < stage_le_ && !m.ple_copy && BASALT_CUDA_CC == 86 &&
++        basalt::core::exp_flag("sm86_ple_copy_stream", 0) != 0) {
++        if (cudaStreamCreateWithFlags(&m.ple_copy, cudaStreamNonBlocking) != cudaSuccess) {
++            m.ple_copy = nullptr; cudaGetLastError(); ok = false;
++        }
++    }
+     if (m.guess_host == nullptr) {   // the routing guess of a chunk below stream_all_min(), outside the loan
+         const int64_t rows = std::min<int64_t>(chunk, stream_all_min() - 1) * K;
+         void* hd = nullptr;
+@@ -197,7 +206,10 @@
+         uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
+         void* ws = o.take<uint8_t>(GEMM_WS, ok);
+         if (!ok) { err = "prefill: GEMM scratch does not fit"; return false; }
++        uint16_t* ds = dequant_side_on(m.g->native_dense) ? o.take<uint16_t>((size_t) GEMM_SCRATCH, ok) : nullptr;
++        if (!ok) { err = "prefill: DEQUANT_SIDE scratch does not fit"; return false; }
+         if (!m.gemm.init_external(stream, gs, GEMM_SCRATCH, ws, GEMM_WS, err)) return false;
++        if (!m.gemm.set_dequant_side(ds, err)) return false;
+     }
+     if (!carve(T, &o)) {
+         err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";
+diff --git a/src/models/qwen4exp/prefill/ple.cpp b/src/models/qwen4exp/prefill/ple.cpp
+--- a/src/models/qwen4exp/prefill/ple.cpp
++++ b/src/models/qwen4exp/prefill/ple.cpp
+@@ -1,4 +1,7 @@
++#include "sm86_ple_prefill.hpp"
++#include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
+ #include "run.hpp"
++#include "basalt/core/progress_wait.hpp"
+ #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+ #include "basalt/models/qwen4exp/decode/mtp.hpp"
+ #include "basalt/models/qwen4exp/kernels/ngram.hpp"
+@@ -32,8 +35,12 @@
+             pv[0] = pv[1];
+             pv[1] = tok;
+         }
++        if(m.ple_compact)
++            return ss.ple.table->gather_compact_iq4_rows(ids+a*basalt::kernels::PLE_N_HEADS,
++                (size_t)(b-a),reinterpret_cast<uint8_t*>(m.ple_emb_host[buf])+a*kCompactPleToken,
++                pe,&ple_completed[buf]);
+         return ss.ple.table->gather_rows(ids + a * basalt::kernels::PLE_N_HEADS, (size_t) (b - a),
+-                                         m.ple_emb_host[buf] + a * N, pe);
++                                         m.ple_emb_host[buf] + a * N, pe, &ple_completed[buf]);
+     };
+     constexpr int64_t kPerThread = 2048;
+     const int nt = (int) std::clamp<int64_t>(T / kPerThread, 1, 8);
+@@ -55,15 +62,22 @@
+     if (!ple_pending) return true;
+     ple_pending = false;
+     const auto tp = Clock::now();
++    core::progress_at("reading the prompt (batched): PLE rows for tokens", T, p0);
++    core::progress_wait(ple_next, run.ple_completed[ple_buf]);
+     if (!ple_next.get()) {
+         err = ple_next_err;
+         return false;
+     }
++    const double wait_ms = ms_since(tp);
++    if (wait_ms >= 1000.0)
++        basalt::log::info("basalt prefill", "PLE gather: tokens=%lld page_completions=%llu wait_ms=%.0f",
++                         (long long) T, (unsigned long long) run.ple_completed[ple_buf].load(), wait_ms);
++    core::progress_at("reading the prompt (batched): layer", std::max<int64_t>(LB, 1), p0);
+     // (a pinned buffer only: a pageable copy stages through the host)
+     side = side && m.ple_go != nullptr && m.ple_pageable[ple_buf].empty();
+-    cudaStream_t const up = side ? m.copy : m.cs;
+-    if ((side && (cudaEventRecord(m.ple_go, m.cs) != cudaSuccess || cudaStreamWaitEvent(m.copy, m.ple_go) != cudaSuccess)) ||
+-        cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, up) !=
++    cudaStream_t const up = side ? (m.ple_copy ? m.ple_copy : m.copy) : m.cs;
++    if ((side && (cudaEventRecord(m.ple_go, m.cs) != cudaSuccess || cudaStreamWaitEvent(up, m.ple_go) != cudaSuccess)) ||
++        cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], ple_upload_bytes((size_t)T,N,m.ple_compact), cudaMemcpyHostToDevice, up) !=
+             cudaSuccess ||
+         cudaEventRecord(m.ple_copied[ple_buf], up) != cudaSuccess) {
+         err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+@@ -75,6 +89,7 @@
+             err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+             return false;
+         }
++        run.ple_completed[ple_buf ^ 1].store(0, std::memory_order_relaxed);
+         ple_next = std::async(std::launch::async, [&run = run, c1 = c0 + T, b = ple_buf ^ 1] {
+             return run.ple_gather(c1, b, run.ple_next_err);
+         });
+@@ -119,6 +134,10 @@
+ 
+ bool Prefill::Run::Chunk::ple_layer(int64_t l) {
+     if (l != 1 || !ple_on) return true;
++    // Keep the chunk's BF16 residual when the batched postops can read it.
++    if(ple_batch && N==2048 && BASALT_CUDA_CC==86 &&
++       basalt::core::exp_flag("sm86_pf_ple_hc_bf16",0)==1)
++        return ple_rows();
+     // the PLE block works on the FP32 rows
+     r_widen(m.Rb, T * D, m.cs);
+     const bool ok = ple_rows();
+@@ -133,7 +152,7 @@
+         const auto tp = Clock::now();
+         const basalt::kernels::PleWeights& pw = ss.ple.w;
+         const int64_t HD = basalt::kernels::ple_hc_dim();
+-        const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * 2 + 4096;
++        const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * 2 + 4096 + (m.ple_compact?(uint64_t)N*4:0);
+         const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
+         for (int64_t s0 = 0; s0 < T; s0 += SB) {
+             const int64_t nb = std::min(SB, T - s0);
+@@ -144,7 +163,16 @@
+             float* val = carve_f((size_t) nb * N);
+             float* gate = carve_f((size_t) nb * 4);
+             uint16_t* e16 = (uint16_t*) carve_f((size_t) nb * N / 2);
+-            const float* emb = m.ple_emb + s0 * N;
++            const float* emb = nullptr;
++            if(m.ple_compact) {
++                float* decoded=carve_f((size_t)nb*N);
++                try {
++                    basalt::kernels::ple_compact_iq4_prefill(
++                        reinterpret_cast<const uint8_t*>(m.ple_emb)+(size_t)s0*kCompactPleToken,
++                        (int)nb,decoded,m.cs);
++                } catch(const std::exception& e){err=std::string("prefill PLE compact: ")+e.what();return false;}
++                emb=decoded;
++            } else emb=m.ple_emb+s0*N;
+             if (pw.key_bf16 != nullptr) {
+                 to_bf16(emb, e16, nb * N, m.cs);
+                 m.gemm.bf16(e16, pw.key_bf16, key, nb, HD, N);
+@@ -155,6 +183,10 @@
+             }
+             m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
+             try {
++                if(N==2048 && BASALT_CUDA_CC==86 &&
++                   basalt::core::exp_flag("sm86_pf_ple_hc_bf16",0)==1)
++                    basalt::kernels::native_ple_postops_batch_bf16(key,m.Rb+s0*D,val,ss.ple.hist,pw,qn,gate,(int)nb,m.cs);
++                else
+                 basalt::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gate, (int) nb, m.cs);
+             } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
+         }
+@@ -166,7 +198,14 @@
+             po.normalized = m.ple_norm;
+             po.result = m.R + t * D;
+             try {
+-                basalt::kernels::ple_block(m.ple_emb + t * N, m.R + t * D, ss.ple.hist, ss.ple.w, po,
++                const float* emb=nullptr;
++                if(m.ple_compact) {
++                    float* decoded=reinterpret_cast<float*>(m.region);
++                    basalt::kernels::ple_compact_iq4_prefill(
++                        reinterpret_cast<const uint8_t*>(m.ple_emb)+(size_t)t*kCompactPleToken,1,decoded,m.cs);
++                    emb=decoded;
++                } else emb=m.ple_emb+t*N;
++                basalt::kernels::ple_block(emb, m.R + t * D, ss.ple.hist, ss.ple.w, po,
+                                            ss.ple.scratch, m.cs);
+             } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
+             basalt::kernels::ple_history_advance(ss.ple.hist, m.ple_norm, m.cs);
+diff --git a/src/models/qwen4exp/prefill/projection.cpp b/src/models/qwen4exp/prefill/projection.cpp
+--- a/src/models/qwen4exp/prefill/projection.cpp
++++ b/src/models/qwen4exp/prefill/projection.cpp
+@@ -33,11 +33,20 @@
+ }
+ bool dense_proj(Gemm& gm, bool native, const core::LayerView& v, const uint16_t* X, int64_t T,
+                 std::initializer_list<DenseOut> outs, std::string& err, prefill::i8::Epilogue epi) {
++    // Canonical BF16 K/V is resident when native GGUF MMVQ does not serve it.
++    auto bf16_kv = [](const DenseOut& p) {
++        const std::string name(p.suffix);
++        return (name == "attn_k.weight" || name == "attn_v.weight") &&
++               p.w->native_data == nullptr && p.w->resident && p.w->data &&
++               p.w->kind == core::WeightKind::Bf16InF32 && !p.w->quantized() &&
++               p.w->ne0 > 0 && p.w->ne1 > 0 &&
++               p.w->bytes == (uint64_t) p.w->ne0 * (uint64_t) p.w->ne1 * sizeof(uint16_t);
++    };
+     Gemm::I8Out o[5];
+     int n = 0;
+     int64_t K = 0;
+     for (const DenseOut& p : outs) {
+-        if (native ? p.w->native_data == nullptr : p.w->i8 == nullptr) {
++        if (native ? (p.w->native_data == nullptr && !bf16_kv(p)) : p.w->i8 == nullptr) {
+             err = "prefill: " + v.name(p.suffix) +
+                   (native ? " has no GGUF blocks (the pack has no dense_i8 section)" : " has no int8 copy (the pack's dense_i8 section)");
+             return false;
+@@ -72,10 +81,14 @@
+         return true;
+     }
+     for (const DenseOut& p : outs) {
++        const bool bf = bf16_kv(p);
++        const int type = bf ? 30 : p.w->native_type;
++        const void* weights = bf ? p.w->data : p.w->native_data;
+         if (epi == prefill::i8::Epilogue::StoreBF16)
+-            gm.native_bf16(X, p.w->native_type, p.w->native_data, static_cast<uint16_t*>(p.Y), T, p.w->ne1, p.w->ne0, p.ldy);
++            gm.native_bf16(X, type, weights, static_cast<uint16_t*>(p.Y), T, p.w->ne1, p.w->ne0, p.ldy, true);
+         else
+-            gm.native(X, p.w->native_type, p.w->native_data, static_cast<float*>(p.Y), T, p.w->ne1, p.w->ne0, p.ldy);
++            gm.native(X, type, weights, static_cast<float*>(p.Y), T, p.w->ne1, p.w->ne0, p.ldy,
++                      bf && epi == prefill::i8::Epilogue::Add ? 1.f : 0.f, true);
+     }
+     return true;
+ }
+diff --git a/src/models/qwen4exp/prefill/run.cpp b/src/models/qwen4exp/prefill/run.cpp
+--- a/src/models/qwen4exp/prefill/run.cpp
++++ b/src/models/qwen4exp/prefill/run.cpp
+@@ -68,6 +68,10 @@
+     if (const cudaError_t cst = cudaStreamSynchronize(m.copy); cst != cudaSuccess) {
+         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
+         return false;
++    }
++    if (m.ple_copy) {
++        const cudaError_t pst = cudaStreamSynchronize(m.ple_copy);
++        if (pst != cudaSuccess) { err = std::string("prefill: PLE copy stream: ") + cudaGetErrorString(pst); return false; }
+     }
+     static const bool tp_check = basalt::core::exp_flag("qsa_two_pass_check", 0) != 0 &&
+                                  basalt::core::exp_flag("qsa_select_3x", 0) == 0;
+diff --git a/src/models/qwen4exp/prefill/run.hpp b/src/models/qwen4exp/prefill/run.hpp
+--- a/src/models/qwen4exp/prefill/run.hpp
++++ b/src/models/qwen4exp/prefill/run.hpp
+@@ -65,8 +65,9 @@
+     // the PLE block batched over the chunk: a BF16 or GGUF-native key (else token by token)
+     const bool ple_batch = ple_on &&
+                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
+-                           m.region_bytes / ((uint64_t) (3 * basalt::kernels::ple_hc_dim() + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
++                           m.region_bytes / ((uint64_t) (3 * basalt::kernels::ple_hc_dim() + N + 4) * 4 + (uint64_t) N * 2 + 4096 + (m.ple_compact?(uint64_t)N*4:0)) >= 64;
+     const int32_t prev0[2] = {prev[0], prev[1]};
++    std::atomic<uint64_t> ple_completed[2]{};
+     std::string ple_next_err;
+     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
+     int ple_buf = 0;
+diff --git a/src/models/qwen4exp/prefill/sm86_ple_prefill.hpp b/src/models/qwen4exp/prefill/sm86_ple_prefill.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/models/qwen4exp/prefill/sm86_ple_prefill.hpp
+@@ -0,0 +1,19 @@
++#pragma once
++#include "basalt/core/diag.hpp"
++#include "basalt/models/qwen4exp/kernels/ngram.hpp"
++#include <cstddef>
++#include <cstdint>
++namespace basalt::prefill::detail {
++constexpr size_t kCompactPleToken=16*72;
++inline bool compact_ple_prefill(int64_t embd,const basalt::kernels::PleTable* table) {
++#if BASALT_CUDA_CC == 86
++    return embd==2048 && table && table->compact_iq4_ready() &&
++           basalt::core::exp_flag("sm86_pf_ple_compact",0)==1;
++#else
++    (void)embd;(void)table;return false;
++#endif
++}
++inline size_t ple_upload_bytes(size_t T,int64_t N,bool compact) {
++    return T*(compact?kCompactPleToken:(size_t)N*sizeof(float));
++}
++}
+diff --git a/src/models/qwen4exp/prefill/state.hpp b/src/models/qwen4exp/prefill/state.hpp
+--- a/src/models/qwen4exp/prefill/state.hpp
++++ b/src/models/qwen4exp/prefill/state.hpp
+@@ -88,6 +88,9 @@
+     uint16_t *shared = nullptr, *sgate = nullptr, *sup = nullptr;   // BF16 rows
+     int32_t *ids = nullptr, *slot_dev = nullptr, *src_dev = nullptr;
+     uint16_t *Xs = nullptr, *Hh = nullptr;
++    float* q4s_xr=nullptr;
++    void* q4s_scratch=nullptr;
++    void* q4s_plan=nullptr;
+     // MMQ: the activations quantized per layer, H in FP32 and its group's quantized rows, the identity
+     // row map, the group bounds, the group buffers of gathered experts
+     void *Xq = nullptr, *Hq = nullptr;
+@@ -146,9 +149,11 @@
+     int64_t ahead_layer[2] = {-1, -1};
+     cudaEvent_t ahead_ev = nullptr;          // where on the compute stream the copies ahead may start
+     // PLE
+-    float* ple_emb = nullptr;
++    float* ple_emb = nullptr; // FP32 rows or compact bytes when ple_compact
++    bool ple_compact = false;
+     std::vector<float> ple_pageable[2];      // the fallback when no more RAM can be pinned
+     float* ple_emb_host[2] = {};             // pinned, double-buffered: the next chunk's rows are read while this
++    cudaStream_t ple_copy = nullptr;      // dedicated PLE DMA, independent of expert fetches
+     cudaEvent_t ple_go = nullptr;            // the compute stream's point the side upload of the rows starts after
+     cudaEvent_t ple_copied[2] = {};          // one runs; the event marks that buffer's upload done
+     std::vector<uint32_t> ple_rows[2];
+diff --git a/src/prefill/moe_fp4.cu b/src/prefill/moe_fp4.cu
+--- a/src/prefill/moe_fp4.cu
++++ b/src/prefill/moe_fp4.cu
+@@ -51,15 +51,65 @@
+                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
+ }
+ 
++// The three helpers below feed the pre-sm_100 branch of mma_fp4 only: the device pass of sm_100+ uses the
++// mx f4 nvf4 MMA, so keep them out of --Werror's unused-function diagnostics there.
++[[maybe_unused]] __device__ __forceinline__ unsigned ue4m3_to_f16x2(unsigned byte) {
++    const __half_raw h = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (byte & 0x7Fu), __NV_E4M3);
++    return (unsigned) h.x | ((unsigned) h.x << 16);
++}
++[[maybe_unused]] __device__ __forceinline__ unsigned hmul2_bits(unsigned a, unsigned b) {
++    __half2 ha = *reinterpret_cast<const __half2*>(&a);
++    __half2 hb = *reinterpret_cast<const __half2*>(&b);
++    __half2 hc = __hmul2(ha, hb);
++    return *reinterpret_cast<const unsigned*>(&hc);
++}
++[[maybe_unused]] __device__ __forceinline__ void e2m1x8_to_f16x2_scaled(unsigned w, unsigned sc_h2, unsigned (&d)[4]) {
++    constexpr uint16_t kMag[8] = {0x0000u, 0x3800u, 0x3c00u, 0x3e00u, 0x4000u, 0x4200u, 0x4400u, 0x4600u};
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const unsigned b = (w >> (8 * i)) & 0xFFu;
++        const unsigned lo = ((b & 8u) << 12) | kMag[b & 7u];
++        const unsigned hi = (((b >> 4) & 8u) << 12) | kMag[(b >> 4) & 7u];
++        d[i] = hmul2_bits(lo | (hi << 16), sc_h2);
++    }
++}
+ // c += A (16 tokens x 64 values, E2M1 with a UE4M3 scale per 16) * B (64 x 8 weight rows, same format)
+ __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
+                                         unsigned sfb) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+     constexpr unsigned short kId = 0;
+     asm volatile("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
+                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(kId), "h"(kId),
+                    "r"(sfb), "h"(kId), "h"(kId));
++#else
++    const int lane = threadIdx.x & 31, group = lane >> 2, tig = lane & 3;
++    const unsigned sfa0_w = __shfl_sync(0xffffffffu, sfa, (group << 2) | 0);
++    const unsigned sfa1_w = __shfl_sync(0xffffffffu, sfa, (group << 2) | 1);
++    const int sh0 = 8 * (tig >> 1);
++    const int sh1 = 8 * (2 + (tig >> 1));
++    unsigned a0d[4], a1d[4], b0d[4];
++    e2m1x8_to_f16x2_scaled(a[0], ue4m3_to_f16x2((sfa0_w >> sh0) & 0xFFu), a0d);
++    e2m1x8_to_f16x2_scaled(a[1], ue4m3_to_f16x2((sfa1_w >> sh0) & 0xFFu), a1d);
++    e2m1x8_to_f16x2_scaled(b0,   ue4m3_to_f16x2((sfb    >> sh0) & 0xFFu), b0d);
++    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
++                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
++                 : "r"(a0d[0]), "r"(a1d[0]), "r"(a0d[1]), "r"(a1d[1]), "r"(b0d[0]), "r"(b0d[1]));
++    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
++                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
++                 : "r"(a0d[2]), "r"(a1d[2]), "r"(a0d[3]), "r"(a1d[3]), "r"(b0d[2]), "r"(b0d[3]));
++    unsigned a2d[4], a3d[4], b1d[4];
++    e2m1x8_to_f16x2_scaled(a[2], ue4m3_to_f16x2((sfa0_w >> sh1) & 0xFFu), a2d);
++    e2m1x8_to_f16x2_scaled(a[3], ue4m3_to_f16x2((sfa1_w >> sh1) & 0xFFu), a3d);
++    e2m1x8_to_f16x2_scaled(b1,   ue4m3_to_f16x2((sfb    >> sh1) & 0xFFu), b1d);
++    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
++                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
++                 : "r"(a2d[0]), "r"(a3d[0]), "r"(a2d[1]), "r"(a3d[1]), "r"(b1d[0]), "r"(b1d[1]));
++    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
++                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
++                 : "r"(a2d[2]), "r"(a3d[2]), "r"(a2d[3]), "r"(a3d[3]), "r"(b1d[2]), "r"(b1d[3]));
++#endif
+ }
+ 
+ __device__ __forceinline__ void cp_async8(void* dst, const void* src) {
+@@ -137,14 +187,34 @@
+     return ((m & 1u) ? 1.5f : 1.0f) * (float) (1u << ((m >> 1) - 1u));
+ }
+ 
++// sm_100+ rounds E2M1 with cvt.rn.satfinite in e2m1_block; the host pass and older arches use this.
++[[maybe_unused]] __device__ __forceinline__ uint8_t f32_to_e2m1_rn(float v) {
++    const uint32_t bits = __float_as_uint(v);
++    const uint8_t sign = (uint8_t) ((bits >> 28) & 8u);
++    const float a = fabsf(v);
++    uint8_t c;
++    if (!(a > 0.25f)) c = 0u;
++    else if (a < 0.75f) c = 1u;
++    else if (a <= 1.25f) c = 2u;
++    else if (a < 1.75f) c = 3u;
++    else if (a <= 2.5f) c = 4u;
++    else if (a < 3.5f) c = 5u;
++    else if (a <= 5.0f) c = 6u;
++    else c = 7u;
++    return sign | c;
++}
+ // 16 values times inv into E2M1 codes (the sub-block layout below)
+ __device__ __forceinline__ void e2m1_block(const float* x, float inv, uint32_t* w) {
+     w[0] = w[1] = 0;
+ #pragma unroll
+     for (int j = 0; j < 8; ++j) {
+         unsigned short c;
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+         asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
+             : "=h"(c) : "f"(x[j] * inv), "f"(x[j + 8] * inv));
++#else
++        c = (unsigned short) (f32_to_e2m1_rn(x[j] * inv) | (f32_to_e2m1_rn(x[j + 8] * inv) << 4));
++#endif
+         w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
+     }
+ }
+@@ -275,8 +345,12 @@
+ #pragma unroll
+             for (int j = 0; j < 8; ++j) {
+                 unsigned short c;
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+                 asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
+                     : "=h"(c) : "f"(v[j]), "f"(v[j + 8]));
++#else
++                c = (unsigned short) (f32_to_e2m1_rn(v[j]) | (f32_to_e2m1_rn(v[j + 8]) << 4));
++#endif
+                 w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
+             }
+         }
+@@ -1150,13 +1224,15 @@
+ // per row run, one tensor map per expert), the activations are the token planes (gathered per row by cp.async) and the
+ // tiled H planes, and every output keeps the plain kernels' MMA chain over K, so the products are the same bits.
+ // Adapted from NInfer (Neroued and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
++constexpr int kGateTiles = 3;   // 64-token tiles a gate/up block (the down keeps two)
++#if BASALT_CUDA_CC != 86
+ namespace tma {
+ 
+ constexpr int kStep = 256;                      // K values a stage
+ constexpr int kStepBytes = kStep / 64 * 36;     // a weight row's four blocks of one stage
+ constexpr int kStages = 2;
+ 
+-constexpr int kGateTiles = 3;   // 64-token tiles a gate/up block (the down keeps two)
++
+ 
+ template <bool GATE> struct Shape {
+     static constexpr int bt = GATE ? kGateTiles : 2;   // 64-token tiles a block
+@@ -1530,10 +1606,17 @@
+ }
+ 
+ }  // namespace tma
++#endif
+ 
+ }  // namespace
+ 
+-bool tma_fits(int n_embd, int ff) { return tma::fits(n_embd, ff); }
++bool tma_fits(int n_embd, int ff) {
++#if BASALT_CUDA_CC == 86
++    return false;
++#else
++    return tma::fits(n_embd, ff);
++#endif
++}
+ 
+ size_t a4_bytes(int64_t rows, int64_t cols, int experts) {
+     return (size_t) ((rows + kTileTokens - 1) / kTileTokens + experts) * (size_t) ((cols + kKTile - 1) / kKTile) * kAStage;
+@@ -1549,7 +1632,7 @@
+ 
+ void plan_blocks(const int32_t* bounds, int n, int32_t* tile_off, int32_t* blk_off, void* stream, int32_t* blk_gate) {
+     if (n <= 0 || n > 1024) { basalt::log::error("basalt", "prefill fp4: %d experts to plan", n); std::exit(1); }
+-    plan_blocks_kernel<<<1, (n + 31) / 32 * 32, 0, (cudaStream_t) stream>>>(bounds, n, tile_off, blk_off, blk_gate, tma::kGateTiles);
++    plan_blocks_kernel<<<1, (n + 31) / 32 * 32, 0, (cudaStream_t) stream>>>(bounds, n, tile_off, blk_off, blk_gate, kGateTiles);
+     ck(cudaGetLastError(), "plan blocks");
+ }
+ 
+@@ -1763,6 +1846,7 @@
+     const int64_t blocks = max_blocks(b.total_rows, b.n);
+     const unsigned qblocks = (unsigned) std::min<int64_t>(1024, (b.total_rows + 7) / 8);
+ 
++#if BASALT_CUDA_CC != 86
+     if (tma_fits(kN, kFF)) {
+         tma::Args a{};
+         for (int j = 0; j < b.n; ++j) a.blob[j] = b.blob[j];
+@@ -1782,6 +1866,7 @@
+         return;
+     }
+ 
++#endif
+     BatchGemmArgs gu{};
+     for (int j = 0; j < b.n; ++j) gu.blob[j] = b.blob[j];
+     gu.w_off = 0; gu.w_cols = kN; gu.half = kFF; gu.n = b.n;
+diff --git a/tests/kernels/gdn_seg_split_parity.cpp b/tests/kernels/gdn_seg_split_parity.cpp
+--- a/tests/kernels/gdn_seg_split_parity.cpp
++++ b/tests/kernels/gdn_seg_split_parity.cpp
+@@ -126,7 +126,7 @@
+     for (int p = 0; p < 2; ++p) {
+         DecRecArgs b = a;
+         b.h = o[p].h; b.gate = o[p].gate; b.beta = o[p].beta; b.y = o[p].y; b.y16 = o[p].y16; b.yq = o[p].yq;
+-        if (p == 0) dec_gdn_rec_seg(b, d_rows, 0, (int) seg.size(), max_n, S0, dd[0]);
++        if (p == 0) dec_gdn_rec_seg(b, d_rows, 0, (int) seg.size(), max_n, S0, dd[0], 0, 0, rows);
+         else {
+             b.o = o[p].o;
+             dec_gdn_gates(b, rows, gates, S0);
+@@ -170,14 +170,16 @@
+     return 77;
+ #endif
+     cudaStreamCreate(&S0);
+-    const Geo big{5120, 16, 48}, small{2560, 16, 32};
++    const Geo big{5120, 16, 48}, small{2560, 16, 32}, a3b{2048, 16, 32};
+     const std::vector<std::vector<int>> mixes = {{1, 1}, {5, 3}, {8, 8}, {2, 14}, {16}, {4, 4, 4}, {9, 7}};
+-    for (const Geo& g : {big, small})
++    for (const Geo& g : {big, small, a3b})
+         for (const auto& m : mixes) run(g, m, false, GdnGate::Sigmoid, false);
+     for (const auto& m : mixes) run(big, m, true, GdnGate::Silu, true);
+     run(small, {6, 3}, true, GdnGate::Sigmoid, true);
+     for (const auto& m : mixes) run(big, m, true, GdnGate::Silu, true, true);
+     run(small, {8, 5, 3}, false, GdnGate::Sigmoid, false, true);
++    run(a3b, {1, 8, 5}, true, GdnGate::Silu, true);
++    run(a3b, {1, 8, 5}, true, GdnGate::Silu, true, true);
+     std::printf("%s\n", fails ? "FAIL" : "PASS");
+     return fails ? 1 : 0;
+ }
+diff --git a/tests/kernels/sampler_parity.cpp b/tests/kernels/sampler_parity.cpp
+--- a/tests/kernels/sampler_parity.cpp
++++ b/tests/kernels/sampler_parity.cpp
+@@ -1245,7 +1245,61 @@
+     return bad;
+ }
+ 
++
++// Strata's point-mass case is a special case of the native GPU p-q
++// sampler already in Basalt. The same row's p is uniform over four
++// tokens, one boosted before a frequency penalty. Verify its marginal
++// distribution and accepted-draft rate for inside/outside proposals.
++static int pointmass_parity() {
++    using namespace basalt::kernels;
++    constexpr int V=128,T=8,R=512;
++    float *lg=nullptr,*qp=nullptr;int *hist=nullptr,*out=nullptr,*draft=nullptr,*qi=nullptr;
++    check(cudaMalloc(&lg,T*V*4),"logits");check(cudaMalloc(&qp,T*4),"q_p");
++    check(cudaMalloc(&hist,T*4),"history");check(cudaMalloc(&out,T*4),"out");
++    check(cudaMalloc(&draft,T*4),"draft");check(cudaMalloc(&qi,T*4),"q_ids");
++    std::vector<float> h(T*V,-1000.f),q(T,1.f);
++    std::vector<int> hh(T,0),d(T),got(T);
++    for(int t=0;t<T;++t) {
++        for(int v=0;v<4;++v)h[t*V+v]=0.f;
++        h[t*V]=.25f;d[t]=t%2==0?0:127;
++    }
++    check(cudaMemcpy(lg,h.data(),h.size()*4,cudaMemcpyHostToDevice),"logits upload");
++    check(cudaMemcpy(qp,q.data(),q.size()*4,cudaMemcpyHostToDevice),"q upload");
++    check(cudaMemcpy(hist,hh.data(),hh.size()*4,cudaMemcpyHostToDevice),"history upload");
++    check(cudaMemcpy(draft,d.data(),d.size()*4,cudaMemcpyHostToDevice),"draft upload");
++    check(cudaMemcpy(qi,d.data(),d.size()*4,cudaMemcpyHostToDevice),"q ids upload");
++    int failures=0;
++    for(int split:{0,1,2,3}) {
++        SamplerParams p;p.top_k=split==3?0:4;p.top_p=1.f;p.min_p=.1f;p.temperature=.8f;
++        p.seed=860179;p.penalty_last_n=1;p.penalty_freq=.25f;
++        p.n_drawn=T;p.drafts=draft;p.q_ids=qi;p.q_p=qp;p.q_n=1;p.draw_drafts=true;
++        int counts[2][4]={};int invalid=0,accepted[2]={};
++        for(int r=0;r<R;++r) {
++            p.counter=(uint64_t)r*T;
++            sample_tokens_split(split,lg,T,V,hist,1,p,out,nullptr,0,nullptr,nullptr);
++            check(cudaMemcpy(got.data(),out,T*4,cudaMemcpyDeviceToHost),"pointmass sample");
++            for(int t=0;t<T;++t) {
++                int v=got[t],group=t%2;
++                if(v<0||v>=4)++invalid;else ++counts[group][v];
++                accepted[group]+=v==d[t];
++            }
++        }
++        bool ok=invalid==0 && accepted[1]==0;
++        const double n=R*T/2.;
++        for(int g=0;g<2;++g)for(int v=0;v<4;++v)
++            ok &= std::fabs(counts[g][v]/n-.25)<.055;
++        ok &= std::fabs(accepted[0]/n-.25)<.055;
++        failures+=!ok;
++        std::printf("pointmass GPU split %d: %s accepted %.4f, outside %d\n",
++            split,ok?"PASS":"FAIL",accepted[0]/n,accepted[1]);
++    }
++    for(void* p:{(void*)lg,(void*)qp,(void*)hist,(void*)out,(void*)draft,(void*)qi})cudaFree(p);
++    return failures?1:0;
++}
++
+ int main(int argc, char** argv) {
++    if(argc==2 && std::strcmp(argv[1],"--pointmass")==0)return pointmass_parity();
++
+     bool selftest = false, bench = false, split = false, drawn = false, dist = false;
+     for (int i = 1; i < argc; ++i) {
+         if (std::string(argv[i]) == "--dist") dist = true;
+diff --git a/tests/models/qwen4exp/kernels/dec_gdn_parity.cpp b/tests/models/qwen4exp/kernels/dec_gdn_parity.cpp
+--- a/tests/models/qwen4exp/kernels/dec_gdn_parity.cpp
++++ b/tests/models/qwen4exp/kernels/dec_gdn_parity.cpp
+@@ -39,7 +39,11 @@
+ 
+ namespace {
+ 
++#ifdef BASALT_GDN_TEST_A3B
++constexpr int N = 2048, HK = 16, HV = 32, S = 128, C = 2 * HK * S + HV * S, ZV = HV * S;
++#else
+ constexpr int N = 2560, HK = 16, HV = 48, S = 128, C = 2 * HK * S + HV * S, ZV = HV * S;
++#endif
+ constexpr float EPS = 1e-6f;
+ 
+ #define CK(x)                                                                                    \
+@@ -1002,7 +1006,7 @@
+     int dev = 0;
+     cudaDeviceProp p{};
+     CK(cudaGetDeviceProperties(&p, dev));
+-    if (p.major < 9) { std::printf("dec_gdn_parity: needs thread-block clusters (compute capability %d.%d)\n", p.major, p.minor); return 77; }
++    if (p.major < 9 && !(p.major == 8 && p.minor == 6)) { std::printf("dec_gdn_parity: needs SM86 or thread-block clusters (compute capability %d.%d)\n", p.major, p.minor); return 77; }
+     std::printf("%s: %d SMs, L2 %d MB, smem/block opt-in %zu KB\n", p.name, p.multiProcessorCount, p.l2CacheSize >> 20,
+                 p.sharedMemPerBlockOptin >> 10);
+     cudaStream_t s;
+@@ -1011,6 +1015,23 @@
+     CK(cudaStreamCreateWithFlags(&g_side, cudaStreamNonBlocking));
+     CK(cudaEventCreateWithFlags(&g_fork, cudaEventDisableTiming));
+     CK(cudaEventCreateWithFlags(&g_join, cudaEventDisableTiming));
++    // The packed segment and 32-token paths need separate SM86 validation.
++    // This mode tests the ordinary recurrence without skipping any of its
++    // reference, invariance, or state-mutation checks.
++    if (mode == "--single-parity") {
++        const bool ok = parity_gdnf(s);
++        std::printf("dec_gdn_parity single: %s\n", ok ? "PASS" : "FAIL");
++        return ok ? 0 : 1;
++    }
++    if (mode == "--segment-parity") {
++        const bool ok = parity_seg(s);
++        std::printf("dec_gdn_parity segment: %s\n", ok ? "PASS" : "FAIL");
++        return ok ? 0 : 1;
++    }
++    if (p.major == 8 && p.minor == 6) {
++        std::fprintf(stderr, "SM86: use --single-parity; packed segments and wide dense windows not validated yet\n");
++        return 2;
++    }
+     const bool ok = mode == "--bench-only" || (parity_gdnf(s) && parity_seg(s) && parity_wide(s, mode == "--bench") && parity_ple_hist(s));
+     if (mode != "--bench-only") std::printf("dec_gdn_parity: %s\n", ok ? "PASS (bitwise, columns independent of T)" : "FAIL");
+     if (ok && (mode == "--bench" || mode == "--bench-only")) { bench_seg(s); bench(s); }
+diff --git a/tests/models/qwen4exp/kernels/hc8_parity.cpp b/tests/models/qwen4exp/kernels/hc8_parity.cpp
+--- a/tests/models/qwen4exp/kernels/hc8_parity.cpp
++++ b/tests/models/qwen4exp/kernels/hc8_parity.cpp
+@@ -12,6 +12,9 @@
+ //
+ //     build/hc8_parity [--bench] [--a3b]   (--a3b: Qwen4-35B-A3B's widths instead of Flash-Next's)
+ #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
++#include "basalt/kernels/bf16_gemv.hpp"
++#include "basalt/models/qwen4exp/kernels/native_router.hpp"
++#include <stdexcept>
+ #include "basalt/models/qwen4exp/kernels/gr.hpp"
+ #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+ #include "basalt/models/qwen4exp/prefill/gemm.hpp"
+@@ -30,6 +33,9 @@
+ #include <string>
+ #include <vector>
+ 
++namespace basalt::kernels {
++bool hc8_gr_route_a3b(const FusedGrArgs*,int,const uint16_t*,float*,int32_t*,float*,bool,const uint16_t*,float*,void*);
++}
+ namespace K = basalt::kernels;
+ 
+ namespace {
+@@ -149,8 +155,145 @@
+             x.mixed = out.mix + (size_t) t * N;
+         }
+         K::fused_gr_read_multi(a, (int) tok.size(), out.xn, nullptr);
+-        cudaDeviceSynchronize();
++        expect(cudaDeviceSynchronize() == cudaSuccess, "read sync");
+     };
++#ifdef _WIN32
++    if (argc > 1 && std::string(argv[argc-1]) == "--route-check") {
++        expect(a3b && N==2048 && LR==256,"router check A3B shape");
++        if(g_fail) return 1;
++        auto ck=[](cudaError_t e,const char* where) {
++            if(e!=cudaSuccess) throw std::runtime_error(std::string(where)+": "+cudaGetErrorString(e));
++        };
++        cudaStream_t st=nullptr;
++        ck(cudaStreamCreateWithFlags(&st,cudaStreamNonBlocking),"create stream");
++        std::vector<uint16_t> wr(256*N),wg(N),zeros(256*N);
++        for(auto& x:wr) x=bf16(.02f*nd(rng));
++        for(auto& x:wg) x=bf16(.02f*nd(rng));
++        uint16_t *dwr=nullptr,*dwg=nullptr;
++        ck(cudaMalloc((void**)&dwr,wr.size()*2),"router weights");
++        ck(cudaMalloc((void**)&dwg,wg.size()*2),"gate weights");
++        ck(cudaMemcpy(dwg,wg.data(),wg.size()*2,cudaMemcpyHostToDevice),"copy gate");
++        struct RouteOut {float* logits;int32_t* ids;float* weights;float* gate;};
++        RouteOut rr[2]{};
++        for(auto& z:rr) {
++            ck(cudaMalloc((void**)&z.logits,8*256*4),"logits");
++            ck(cudaMalloc((void**)&z.ids,8*8*4),"ids");
++            ck(cudaMalloc((void**)&z.weights,8*8*4),"weights");
++            ck(cudaMalloc((void**)&z.gate,8*4),"gate");
++        }
++        auto args_for=[&](Out& out,int n,bool apply,bool inject) {
++            std::vector<K::FusedGrArgs> a(n);
++            for(int j=0;j<n;++j) {
++                auto& x=a[j];
++                x.R=out.R+(size_t)j*D;x.R_out=out.R+(size_t)j*D;x.apply=apply;
++                x.bo_prev=dbo+(size_t)j*N;x.inj_prev=dinj+(size_t)j*HC;
++                x.w_norm=dwn;x.w_down=(const uint16_t*)kd;x.w_up=(const uint16_t*)ku;
++                x.w_inject=inject?(const uint16_t*)ki:nullptr;
++                x.eps=EPS;x.lo=out.lo+(size_t)j*LR;x.rs=out.rs+(size_t)j*HC;
++                x.inject_out=out.io+(size_t)j*HC;x.mixed=out.mix+(size_t)j*N;
++            }
++            return a;
++        };
++        auto reset=[&](Out& out) {ck(cudaMemcpyAsync(out.R,R.data(),R.size()*4,cudaMemcpyHostToDevice,st),"reset R");ck(cudaStreamSynchronize(st),"reset complete");};
++        auto compare=[&](const void* a,const void* b,size_t bytes,const char* label) {
++            std::vector<unsigned char> x(bytes),y(bytes);
++            ck(cudaMemcpy(x.data(),a,bytes,cudaMemcpyDeviceToHost),"download reference");
++            ck(cudaMemcpy(y.data(),b,bytes,cudaMemcpyDeviceToHost),"download fused");
++            if(x==y) return true;
++            size_t i=0;while(i<bytes && x[i]==y[i]) ++i;
++            uint32_t v0=0,v1=0;size_t p=i/4*4;
++            if(p+4<=bytes){std::memcpy(&v0,x.data()+p,4);std::memcpy(&v1,y.data()+p,4);}
++            std::printf("DIFF %s element=%zu ref=%08x fused=%08x\n",label,i/4,v0,v1);
++            return false;
++        };
++        int cases=0;
++        _putenv_s("BASALT_SM86_HC8_PAIR_DOWN","1");
++        for(int tie=0;tie<=1;++tie) {
++            const auto& w=tie?zeros:wr;
++            ck(cudaMemcpyAsync(dwr,w.data(),w.size()*2,cudaMemcpyHostToDevice,st),"copy router");ck(cudaStreamSynchronize(st),"router copy complete");
++            for(int n=1;n<=8;++n) for(int norm=0;norm<=1;++norm) for(int gate=0;gate<=1;++gate) {
++                bool apply=((n+norm)&1)!=0,inject=((n+gate)&1)!=0;
++                reset(o[0]);reset(o[1]);
++                auto a0=args_for(o[0],n,apply,inject),a1=args_for(o[1],n,apply,inject);
++                expect(K::hc8_gr_read_multi(a0.data(),n,N,HC,st),"reference HC8");
++                if(gate) K::bf16_gemv_fp32_mmvf_pair(o[0].mix,N,dwr,rr[0].logits,256,256,dwg,rr[0].gate,1,1,N,n,st);
++                else K::bf16_gemv_fp32_mmvf_multi(o[0].mix,N,dwr,rr[0].logits,256,N,256,n,st);
++                K::native_router_multi(rr[0].logits,rr[0].ids,rr[0].weights,n,256,8,st,norm!=0);
++                ck(cudaStreamSynchronize(st),"reference complete");
++                auto launch=[&] {
++                    if(!K::hc8_gr_route_a3b(a1.data(),n,dwr,rr[1].logits,rr[1].ids,rr[1].weights,norm!=0,
++                                           gate?dwg:nullptr,gate?rr[1].gate:nullptr,st))
++                        throw std::runtime_error("cooperative HC8 route unavailable");
++                };
++                auto equal=[&] {
++                    bool ok=true;
++                    ok=compare(o[0].R,o[1].R,(size_t)n*D*4,"R")&&ok;
++                    ok=compare(o[0].lo,o[1].lo,(size_t)n*LR*4,"lo")&&ok;
++                    ok=compare(o[0].rs,o[1].rs,(size_t)n*HC*4,"rs")&&ok;
++                    ok=compare(o[0].mix,o[1].mix,(size_t)n*N*4,"mixed")&&ok;
++                    if(inject) ok=compare(o[0].io,o[1].io,(size_t)n*HC*4,"inject")&&ok;
++                    ok=compare(rr[0].logits,rr[1].logits,(size_t)n*256*4,"logits")&&ok;
++                    ok=compare(rr[0].ids,rr[1].ids,(size_t)n*8*4,"ids")&&ok;
++                    ok=compare(rr[0].weights,rr[1].weights,(size_t)n*8*4,"weights")&&ok;
++                    if(gate) ok=compare(rr[0].gate,rr[1].gate,(size_t)n*4,"gate")&&ok;
++                    return ok;
++                };
++                launch();ck(cudaStreamSynchronize(st),"direct complete");
++                bool direct=equal();
++                if(!direct) {std::printf("DIRECT FAIL T=%d norm=%d gate=%d tie=%d\n",n,norm,gate,tie);return 1;}
++                reset(o[1]);
++                cudaGraph_t graph=nullptr;cudaGraphExec_t exec=nullptr;
++                ck(cudaStreamBeginCapture(st,cudaStreamCaptureModeThreadLocal),"begin capture");
++                launch();
++                ck(cudaStreamEndCapture(st,&graph),"end capture");
++                size_t nodes=0;ck(cudaGraphGetNodes(graph,nullptr,&nodes),"graph nodes");
++                if(nodes!=2) {std::printf("unexpected graph node count %zu\n",nodes);return 1;}
++                ck(cudaGraphInstantiateWithFlags(&exec,graph,0),"instantiate");
++                for(int rep=0;rep<2;++rep) {
++                    reset(o[1]);
++                    ck(cudaGraphLaunch(exec,st),"graph launch");
++                    ck(cudaStreamSynchronize(st),"graph complete");
++                    if(!equal()){std::printf("GRAPH FAIL T=%d norm=%d gate=%d tie=%d rep=%d\n",n,norm,gate,tie,rep);return 1;}
++                }
++                ck(cudaGraphExecDestroy(exec),"destroy exec");ck(cudaGraphDestroy(graph),"destroy graph");
++                ++cases;
++                std::printf("ROUTE BITWISE T=%d norm=%d gate=%d tie=%d apply=%d inject=%d nodes=%zu\n",n,norm,gate,tie,apply,inject,nodes);
++            }
++        }
++        _putenv_s("BASALT_SM86_HC8_PAIR_DOWN","0");
++        for(auto& z:rr){cudaFree(z.logits);cudaFree(z.ids);cudaFree(z.weights);cudaFree(z.gate);}
++        cudaFree(dwr);cudaFree(dwg);cudaStreamDestroy(st);
++        std::printf("ROUTE CASES PASSED %d/64\n",cases);
++        return (g_fail || cases!=64)?1:0;
++    }
++    // Compare both dispatches in one process, with identical data and outputs.
++    if (argc > 1 && std::string(argv[argc-1]) == "--paired-check") {
++        expect(a3b && N == 2048 && LR == 256, "paired check A3B shape");
++        for (int inject = 0; inject <= 1; ++inject)
++            for (int apply = 0; apply <= 1; ++apply)
++                for (int width : {1,2,3,4,5,6,7,8,11,24}) {
++                    std::vector<int> tok(width);
++                    for (int i = 0; i < width; ++i) tok[i] = (5*i+3)%TM;
++                    _putenv_s("BASALT_SM86_HC8_PAIR_DOWN","0");
++                    run(0, o[0], tok, apply, inject);
++                    _putenv_s("BASALT_SM86_HC8_PAIR_DOWN","1");
++                    run(0, o[1], tok, apply, inject);
++                    bool same = true;
++                    const float* p0[] = {o[0].R,o[0].lo,o[0].rs,o[0].io,o[0].mix};
++                    const float* p1[] = {o[1].R,o[1].lo,o[1].rs,o[1].io,o[1].mix};
++                    const int per[] = {D,LR,HC,HC,N};
++                    for (int k = 0; k < 5; ++k) {
++                        if (k == 3 && !inject) continue;
++                        const auto a=get(p0[k],(size_t)TM*per[k]), b=get(p1[k],(size_t)TM*per[k]);
++                        for (int j:tok) same = same && std::memcmp(a.data()+j*per[k],b.data()+j*per[k],(size_t)per[k]*4)==0;
++                    }
++                    std::printf("paired down T=%d apply=%d inject=%d %s\n",width,apply,inject,same?"BITWISE":"DIFFERS");
++                    expect(same,"paired down versus original");
++                }
++        _putenv_s("BASALT_SM86_HC8_PAIR_DOWN","0");
++        return g_fail ? 1 : 0;
++    }
++#endif
+     std::vector<int> all(TM);
+     for (int t = 0; t < TM; ++t) all[t] = t;
+     for (int inject = 1; inject >= 0; --inject)
+diff --git a/tests/models/qwen4exp/kernels/ple_dev_parity.cpp b/tests/models/qwen4exp/kernels/ple_dev_parity.cpp
+--- a/tests/models/qwen4exp/kernels/ple_dev_parity.cpp
++++ b/tests/models/qwen4exp/kernels/ple_dev_parity.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ // ple_dev_parity PACK [N]: the device PLE gather (ple_dev.hpp) against PleTable::gather_batch, bit for bit, for N
+ // random windows of 1 to 8 tokens - predecessors absent, EOS in the history and out-of-vocabulary ids included.
+ #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
+@@ -13,7 +14,117 @@
+ 
+ using namespace basalt::kernels;
+ 
++
++static int compact_parity(const char* pack,bool direct,int rounds) {
++    auto ck=[](cudaError_t e,const char* why) {
++        if(e!=cudaSuccess){std::fprintf(stderr,"%s: %s\n",why,cudaGetErrorString(e));std::exit(2);}
++    };
++    basalt::core::ModelFile mf;
++    std::string err;
++    if(!mf.open(pack,err)||!mf.load_meta(err)||!mf.register_gguf_view(err)){
++        std::fprintf(stderr,"%s\n",err.c_str());return 2;
++    }
++    PleConsts c;
++    err=ple_consts_from_meta(basalt::GgufFile(pack),c);
++    if(!err.empty()){std::fprintf(stderr,"%s\n",err.c_str());return 2;}
++    PleTable table;PleIoOptions io;io.mode=direct?PleIo::Direct:PleIo::Mmap;
++    io.lock=false;io.consts=c;
++    if(!table.open(pack,err,io)||!table.compact_iq4_ready()){
++        std::fprintf(stderr,"compact IQ4_NL A3B table required: %s\n",err.c_str());return 2;
++    }
++    uint8_t *raw=nullptr,*mapped=nullptr;float* out=nullptr;
++    ck(cudaHostAlloc((void**)&raw,8*16*72,cudaHostAllocMapped),"mapped raw");
++    ck(cudaHostGetDevicePointer((void**)&mapped,raw,0),"mapped alias");
++    ck(cudaMalloc((void**)&out,8*2048*4),"device out");
++    cudaStream_t cs;ck(cudaStreamCreateWithFlags(&cs,cudaStreamNonBlocking),"stream");
++    cudaGraph_t graphs[9]={};cudaGraphExec_t execs[9]={};
++    for(int T=1;T<=8;++T) {
++        ck(cudaStreamBeginCapture(cs,cudaStreamCaptureModeThreadLocal),"capture");
++        ple_compact_iq4_a3b(mapped,T,out,cs);
++        ck(cudaStreamEndCapture(cs,&graphs[T]),"end capture");
++        ck(cudaGraphInstantiate(&execs[T],graphs[T],0),"instantiate");
++    }
++    std::mt19937 rng(86);int bad=0;
++    for(int w=0;w<rounds;++w) {
++        int T=1+w%8;
++        int32_t prev[2]={w%3==0?c.eos:-1,(int32_t)(rng()%248320)};
++        std::vector<uint32_t> rows(T*16);
++        for(int i=0;i<T;++i) {
++            int32_t tok=(w+i)%7==0?c.eos:(int32_t)(rng()%248320);
++            ngram_rows(&tok,prev,1,c,rows.data()+i*16);
++            prev[0]=prev[1];prev[1]=tok;
++        }
++        // Out-of-range and duplicates exercise zero-fill and dedup.
++        if(w%4==0)rows[0]=0xffffffffu;
++        if(w%5==0)rows[1]=rows[2];
++        std::vector<float> want(T*2048),got(T*2048);
++        table.prefetch_batch(rows.data(),T);
++        if(!table.gather_batch(rows.data(),T,want.data(),err)){std::fprintf(stderr,"%s\n",err.c_str());return 2;}
++        table.prefetch_batch(rows.data(),T);
++        if(!table.gather_compact_iq4(rows.data(),T,raw,err)){std::fprintf(stderr,"%s\n",err.c_str());return 2;}
++        ple_compact_iq4_a3b(mapped,T,out,cs);
++        ck(cudaStreamSynchronize(cs),"direct kernel");
++        ck(cudaMemcpy(got.data(),out,got.size()*4,cudaMemcpyDeviceToHost),"download");
++        bad+=std::memcmp(want.data(),got.data(),got.size()*4)!=0;
++        ck(cudaGraphLaunch(execs[T],cs),"replay");
++        ck(cudaStreamSynchronize(cs),"replay sync");
++        ck(cudaMemcpy(got.data(),out,got.size()*4,cudaMemcpyDeviceToHost),"download graph");
++        bad+=std::memcmp(want.data(),got.data(),got.size()*4)!=0;
++    }
++    for(int T=1;T<=8;++T){cudaGraphExecDestroy(execs[T]);cudaGraphDestroy(graphs[T]);}
++    cudaStreamDestroy(cs);cudaFree(out);cudaFreeHost(raw);
++    std::printf("PLE compact %s: %d/%d failures\n",direct?"Direct":"Mmap",bad,2*rounds);
++    return bad?1:0;
++}
++
++static int compact_prompt_parity(const char* pack,bool direct) {
++    auto ck=[](cudaError_t e,const char* why){
++        if(e!=cudaSuccess){std::fprintf(stderr,"%s: %s\n",why,cudaGetErrorString(e));std::exit(2);}
++    };
++    basalt::core::ModelFile mf;std::string err;
++    if(!mf.open(pack,err)||!mf.load_meta(err)||!mf.register_gguf_view(err)){
++        std::fprintf(stderr,"%s\n",err.c_str());return 2;
++    }
++    PleConsts c;err=ple_consts_from_meta(basalt::GgufFile(pack),c);
++    if(!err.empty()){std::fprintf(stderr,"%s\n",err.c_str());return 2;}
++    PleTable table;PleIoOptions io;io.mode=direct?PleIo::Direct:PleIo::Mmap;io.lock=false;io.consts=c;
++    if(!table.open(pack,err,io)||!table.compact_iq4_ready()){
++        std::fprintf(stderr,"compact A3B table required: %s\n",err.c_str());return 2;
++    }
++    uint8_t* d_raw=nullptr;float* out=nullptr;
++    ck(cudaMalloc((void**)&d_raw,128*16*72),"raw");ck(cudaMalloc((void**)&out,128*2048*4),"out");
++    cudaStream_t cs;ck(cudaStreamCreateWithFlags(&cs,cudaStreamNonBlocking),"stream");
++    std::mt19937 rng(86);int bad=0;
++    for(int T:{16,31,64,128}) {
++        std::vector<uint32_t> rows(T*16);
++        int32_t prev[2]={-1,c.eos};
++        for(int i=0;i<T;++i){
++            int32_t tok=i%11==0?c.eos:(int32_t)(rng()%248320);
++            ngram_rows(&tok,prev,1,c,rows.data()+i*16);
++            prev[0]=prev[1];prev[1]=tok;
++        }
++        rows[0]=0xffffffffu;rows[1]=rows[2];
++        std::vector<uint8_t> raw(T*16*72);std::vector<float> ref(T*2048),got(T*2048);
++        if(!table.gather_rows(rows.data(),T,ref.data(),err)||
++           !table.gather_compact_iq4_rows(rows.data(),T,raw.data(),err)){
++            std::fprintf(stderr,"%s\n",err.c_str());return 2;
++        }
++        ck(cudaMemcpyAsync(d_raw,raw.data(),raw.size(),cudaMemcpyHostToDevice,cs),"upload");
++        ple_compact_iq4_prefill(d_raw,T,out,cs);
++        ck(cudaStreamSynchronize(cs),"prompt unpack");
++        ck(cudaMemcpy(got.data(),out,got.size()*4,cudaMemcpyDeviceToHost),"download");
++        const bool ok=std::memcmp(ref.data(),got.data(),ref.size()*4)==0;
++        bad+=!ok;std::printf("PLE_PREFILL %s T=%d %s\n",direct?"Direct":"Mmap",T,ok?"BITWISE":"FAIL");
++    }
++    cudaStreamDestroy(cs);cudaFree(d_raw);cudaFree(out);return bad?1:0;
++}
+ int main(int argc, char** argv) {
++    if(argc==3 && (!std::strcmp(argv[2],"--compact-prefill")||!std::strcmp(argv[2],"--compact-prefill-direct")))
++        return compact_prompt_parity(argv[1],!std::strcmp(argv[2],"--compact-prefill-direct"));
++
++    if(argc>=3 && (std::strcmp(argv[2],"--compact")==0 || std::strcmp(argv[2],"--compact-direct")==0))
++        return compact_parity(argv[1],std::strcmp(argv[2],"--compact-direct")==0,argc>3?std::atoi(argv[3]):64);
++
+     if (argc < 2) { std::fprintf(stderr, "usage: ple_dev_parity PACK [N]\n"); return 2; }
+     const int n_win = argc > 2 ? std::atoi(argv[2]) : 2000;
+     basalt::core::ModelFile mf;   // a pack registers its tensors and metadata as the GGUF view the loaders read
+diff --git a/tests/models/qwen4exp/kernels/ple_win_parity.cpp b/tests/models/qwen4exp/kernels/ple_win_parity.cpp
+--- a/tests/models/qwen4exp/kernels/ple_win_parity.cpp
++++ b/tests/models/qwen4exp/kernels/ple_win_parity.cpp
+@@ -1,3 +1,4 @@
++#include "basalt/models/qwen4exp/shape.hpp"
+ // tests/models/qwen4exp/kernels/ple_win_parity.cpp - native_ple_window against the verify window's per-row chain (native_gr_post,
+ // ple_block_projected, ple_history_advance, the history copy), bitwise, for windows of 1..7 rows; then both forms
+ // captured as graphs and timed at T = 1..4.
+@@ -46,7 +47,60 @@
+ }
+ }  // namespace
+ 
++
++static int ple_hc_bf16_parity() {
++    using namespace basalt::models::qwen4exp;
++    active_shape_index_ref()=kA3bShape;
++    constexpr int N=2048,D=8192,H=4,HS=9*D,MT=128;
++    std::mt19937 rng(87);std::normal_distribution<float> nd(0.f,1.f);
++    auto randv=[&](size_t n,float sc,float off) {
++        std::vector<float> v(n);for(auto& x:v)x=off+sc*nd(rng);return v;
++    };
++    auto narrow=[](float f){uint32_t u;std::memcpy(&u,&f,4);u+=0x7fff+((u>>16)&1);return(uint16_t)(u>>16);};
++    auto widen=[](uint16_t h){uint32_t u=(uint32_t)h<<16;float f;std::memcpy(&f,&u,4);return f;};
++    auto hr=randv((size_t)MT*D,1.f,0.f);std::vector<uint16_t> hb(hr.size());
++    for(size_t i=0;i<hr.size();++i){hb[i]=narrow(hr[i]);hr[i]=widen(hb[i]);}
++    auto hh=randv(HS,.4f,0.f);
++    auto* r=dalloc<float>(hr.size());auto* rb=dalloc<uint16_t>(hb.size());
++    auto* hist=dalloc<float>(HS);auto* key=dalloc<float>((size_t)MT*D);
++    auto* value=dalloc<float>((size_t)MT*N);auto* qn=dalloc<float>((size_t)MT*D);
++    auto* gate=dalloc<float>(MT*H);auto* nk=dalloc<float>(D);auto* nq=dalloc<float>(D);auto* nc=dalloc<float>(D);
++    auto* cw=dalloc<uint16_t>(D*4);
++    std::vector<uint16_t> hc(D*4);for(auto& x:hc)x=__half_as_ushort(__float2half(.2f*nd(rng)));
++    up(key,randv((size_t)MT*D,.2f,0.f));up(value,randv((size_t)MT*N,.3f,0.f));
++    up(nk,randv(D,.1f,1.f));up(nq,randv(D,.1f,1.f));up(nc,randv(D,.1f,1.f));up(cw,hc);
++    k::PleWeights w;w.norm_key=nk;w.norm_query=nq;w.norm_conv=nc;w.conv1d_f16=cw;
++    cudaStream_t cs;ck(cudaStreamCreateWithFlags(&cs,cudaStreamNonBlocking),"stream");
++    int failures=0,cases=0;
++    for(int T:{1,8,31,64,127,128}) {
++        up(r,hr);up(hist,hh);
++        k::native_ple_postops_batch(key,r,value,hist,w,qn,gate,T,cs);
++        ck(cudaStreamSynchronize(cs),"FP32 ref");
++        auto fr=down(r,(size_t)T*D);auto h0=down(hist,HS);auto q0=down(qn,(size_t)T*D);auto g0=down(gate,T*H);
++        std::vector<uint16_t> ref(fr.size());for(size_t i=0;i<fr.size();++i)ref[i]=narrow(fr[i]);
++        auto reset=[&]{up(rb,hb);up(hist,hh);};
++        auto launch=[&]{k::native_ple_postops_batch_bf16(key,rb,value,hist,w,qn,gate,T,cs);};
++        auto equal=[&]{
++            ck(cudaStreamSynchronize(cs),"BF16 PLE done");
++            return down(rb,ref.size())==ref && ndiff(h0,down(hist,HS))==0 &&
++                ndiff(q0,down(qn,(size_t)T*D))==0 && ndiff(g0,down(gate,T*H))==0;
++        };
++        reset();launch();bool ok=equal();++cases;failures+=!ok;
++        cudaGraph_t graph{};cudaGraphExec_t ge{};
++        ck(cudaStreamBeginCapture(cs,cudaStreamCaptureModeThreadLocal),"capture");
++        launch();ck(cudaStreamEndCapture(cs,&graph),"end");
++        ck(cudaGraphInstantiate(&ge,graph,0),"instantiate");
++        for(int j=0;j<2;++j){reset();ck(cudaGraphLaunch(ge,cs),"replay");bool pass=equal();ok&=pass;++cases;failures+=!pass;}
++        cudaGraphExecDestroy(ge);cudaGraphDestroy(graph);
++        std::printf("PLE_HC BF16 T=%d %s\n",T,ok?"BITWISE":"FAIL");
++    }
++    cudaStreamDestroy(cs);
++    for(void* p:{(void*)r,(void*)rb,(void*)hist,(void*)key,(void*)value,(void*)qn,(void*)gate,(void*)nk,(void*)nq,(void*)nc,(void*)cw})cudaFree(p);
++    std::printf("PLE_HC %d/%d failures\n",failures,cases);return failures?1:0;
++}
+ int main(int argc, char** argv) {
++    if(argc==2 && !std::strcmp(argv[1],"--hc-bf16-prefill"))return ple_hc_bf16_parity();
++
+     const int iters = argc > 1 ? std::atoi(argv[1]) : 500;
+     constexpr int N = k::NG_N_EMBD, H = k::NG_HC, D = k::NG_HC_DIM, HS = k::NG_HIST * k::NG_HC_DIM, MT = 8;
+     std::mt19937 rng(23);
+diff --git a/tests/models/qwen4exp/prefill/prefill_mmq_kq_test.cpp b/tests/models/qwen4exp/prefill/prefill_mmq_kq_test.cpp
+--- a/tests/models/qwen4exp/prefill/prefill_mmq_kq_test.cpp
++++ b/tests/models/qwen4exp/prefill/prefill_mmq_kq_test.cpp
+@@ -548,7 +548,64 @@
+ }
+ }  // namespace
+ 
++
++static int gdn_pair_parity() {
++    constexpr int I=2048,Q=8192,Z=4096,MT=256;
++    std::mt19937 rng(86);std::normal_distribution<float> nd(0.f,.5f);
++    cudaStream_t cs;ck(cudaStreamCreateWithFlags(&cs,cudaStreamNonBlocking),"GDN stream");
++    int failures=0,cases=0;
++    {
++        basalt::prefill::Gemm gm;std::string err;
++        if(!gm.init(cs,32ll<<20,err))throw std::runtime_error(err);
++        // Keep the product temporary at the actual baseline-sized slab.
++        Dev scratch((size_t)256*Q*4),x((size_t)MT*I*2);
++        gm.bind_native(scratch.as<float>(),(int64_t)256*Q);
++        std::vector<uint16_t> hx((size_t)MT*I);
++        for(auto& h:hx)h=ggml_fp32_to_fp16(nd(rng));
++        ck(cudaMemcpyAsync(x.p,hx.data(),hx.size()*2,cudaMemcpyHostToDevice,cs),"input");
++        Dev q0((size_t)MT*Q*2),z0((size_t)MT*Z*2),q1((size_t)MT*Q*2),z1((size_t)MT*Z*2);
++        auto f32=[](uint16_t h){uint32_t u=(uint32_t)h<<16;float f;std::memcpy(&f,&u,4);return f;};
++        auto err_rms=[&](Dev& a,Dev& b,size_t n) {
++            std::vector<uint16_t> h0(n),h1(n);
++            ck(cudaMemcpy(h0.data(),a.p,n*2,cudaMemcpyDeviceToHost),"download ref");
++            ck(cudaMemcpy(h1.data(),b.p,n*2,cudaMemcpyDeviceToHost),"download pair");
++            double d=0,r=0;
++            for(size_t i=0;i<n;++i) {
++                const double u=f32(h0[i]),v=f32(h1[i]);
++                if(!std::isfinite(u)||!std::isfinite(v))return 1e9;
++                d+=(u-v)*(u-v);r+=u*u;
++            }
++            return std::sqrt(d/std::max(r,1e-30));
++        };
++        for(int type:{12,13,23}) {
++            auto gt=(ggml_type)type;
++            std::vector<uint8_t>wq((size_t)Q*ggml_row_size(gt,I)),wz((size_t)Z*ggml_row_size(gt,I));
++            fill_matrix(wq.data(),gt,Q,I,rng);fill_matrix(wz.data(),gt,Z,I,rng);
++            Dev dq(wq.size()),dz(wz.size());
++            ck(cudaMemcpyAsync(dq.p,wq.data(),wq.size(),cudaMemcpyHostToDevice,cs),"Q weights");
++            ck(cudaMemcpyAsync(dz.p,wz.data(),wz.size(),cudaMemcpyHostToDevice,cs),"Z weights");
++            for(int T:{32,64,127,256}) {
++                gm.native_bf16(x.as<uint16_t>(),type,dq.p,q0.as<uint16_t>(),T,Q,I);
++                gm.native_bf16(x.as<uint16_t>(),type,dz.p,z0.as<uint16_t>(),T,Z,I);
++                const bool ran=gm.native_gdn_pair(x.as<uint16_t>(),type,dq.p,dz.p,
++                    q1.as<uint16_t>(),z1.as<uint16_t>(),T,I,Q,Z);
++                ck(cudaStreamSynchronize(cs),"GDN products");
++                const double e0=ran?err_rms(q0,q1,(size_t)T*Q):1e9;
++                const double e1=ran?err_rms(z0,z1,(size_t)T*Z):1e9;
++                const bool ok=e0<=.003&&e1<=.003;
++                ++cases;failures+=!ok;
++                std::printf("GDN_PAIR type=%d T=%d relrms Q=%g Z=%g %s\n",type,T,e0,e1,ok?"PASS":"FAIL");
++            }
++        }
++        ck(cudaStreamSynchronize(cs),"finish");
++    }
++    cudaStreamDestroy(cs);
++    std::printf("GDN_PAIR %d/%d failures\n",failures,cases);
++    return failures?1:0;
++}
+ int main(int argc, char** argv) {
++    if(argc==2 && !std::strcmp(argv[1],"--gdn-pair"))return gdn_pair_parity();
++
+     try {
+         int n_dev = 0;
+         if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {

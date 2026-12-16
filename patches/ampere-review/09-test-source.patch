@@ -1,0 +1,1023 @@
+diff --git a/tests/kernels/bf16_gemv_parity.cpp b/tests/kernels/bf16_gemv_parity.cpp
+--- a/tests/kernels/bf16_gemv_parity.cpp
++++ b/tests/kernels/bf16_gemv_parity.cpp
+@@ -17,11 +17,17 @@
+ #include <cuda_runtime.h>
+ 
+ #include <cmath>
++#include <cstring>
++#include <stdexcept>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <random>
+ #include <string>
+ #include <vector>
++
++namespace basalt::kernels {
++void bf16_qsa_quad_sm86(const float*,const uint16_t* const*,float* const*,const int*,int,void*);
++}
+ 
+ namespace {
+ 
+@@ -56,9 +62,85 @@
+     }
+ }
+ 
++
++int qsa_quad_check() {
++    using namespace basalt::kernels;
++    constexpr int N=2048,T=8,M=4;
++    const int rows[M]={512,512,128,512};
++    std::mt19937 rng(4261);
++    std::normal_distribution<float> g(0.f,1.f);
++    cudaStream_t st=nullptr;
++    check(cudaStreamCreateWithFlags(&st,cudaStreamNonBlocking),"quad stream");
++    std::vector<float> x(N*T);
++    for(auto& v:x) v=g(rng);
++    float* dx=nullptr;
++    check(cudaMalloc((void**)&dx,x.size()*4),"quad input");
++    check(cudaMemcpyAsync(dx,x.data(),x.size()*4,cudaMemcpyHostToDevice,st),"quad upload input");
++    check(cudaStreamSynchronize(st),"quad input ready");
++    uint16_t* dw[M]={};
++    const uint16_t* w[M]={};
++    float* ref[M]={},*out[M]={};
++    for(int j=0;j<M;++j) {
++        std::vector<uint16_t> h((size_t)rows[j]*N);
++        for(auto& v:h) v=bf16_from_f32(g(rng)*.03f);
++        check(cudaMalloc((void**)&dw[j],h.size()*2),"quad weight");
++        check(cudaMemcpyAsync(dw[j],h.data(),h.size()*2,cudaMemcpyHostToDevice,st),"quad upload weight");
++        check(cudaStreamSynchronize(st),"quad weight ready");
++        w[j]=dw[j];
++        check(cudaMalloc((void**)&ref[j],(size_t)rows[j]*T*4),"quad reference");
++        check(cudaMalloc((void**)&out[j],(size_t)rows[j]*T*4),"quad output");
++    }
++    int cases=0;
++    for(int n=1;n<=T;++n) {
++        for(int j=0;j<M;++j)
++            bf16_gemv_fp32_mmvf_multi(dx,N,w[j],ref[j],rows[j],N,rows[j],n,st);
++        check(cudaStreamSynchronize(st),"quad reference complete");
++        auto equal=[&] {
++            for(int j=0;j<M;++j) {
++                std::vector<float> a((size_t)n*rows[j]),b(a.size());
++                check(cudaMemcpy(a.data(),ref[j],a.size()*4,cudaMemcpyDeviceToHost),"quad download ref");
++                check(cudaMemcpy(b.data(),out[j],b.size()*4,cudaMemcpyDeviceToHost),"quad download result");
++                if(std::memcmp(a.data(),b.data(),a.size()*4)!=0) {
++                    size_t i=0;while(i<a.size()&&std::memcmp(&a[i],&b[i],4)==0)++i;
++                    std::printf("QUAD DIFF T=%d matrix=%d index=%zu\n",n,j,i);return false;
++                }
++            }
++            return true;
++        };
++        auto poison=[&] {
++            for(int j=0;j<M;++j) check(cudaMemsetAsync(out[j],0xff,(size_t)rows[j]*T*4,st),"quad poison");
++        };
++        poison();
++        bf16_qsa_quad_sm86(dx,w,out,rows,n,st);
++        check(cudaStreamSynchronize(st),"quad direct");
++        if(!equal())return 1;
++        cudaGraph_t graph=nullptr;cudaGraphExec_t exec=nullptr;
++        check(cudaStreamBeginCapture(st,cudaStreamCaptureModeThreadLocal),"quad capture");
++        bf16_qsa_quad_sm86(dx,w,out,rows,n,st);
++        check(cudaStreamEndCapture(st,&graph),"quad end");
++        size_t nodes=0;check(cudaGraphGetNodes(graph,nullptr,&nodes),"quad nodes");
++        if(nodes!=1)return 1;
++        check(cudaGraphInstantiateWithFlags(&exec,graph,0),"quad instantiate");
++        for(int rep=0;rep<2;++rep) {
++            poison();
++            check(cudaGraphLaunch(exec,st),"quad replay");
++            check(cudaStreamSynchronize(st),"quad replay done");
++            if(!equal())return 1;
++        }
++        check(cudaGraphExecDestroy(exec),"quad exec destroy");
++        check(cudaGraphDestroy(graph),"quad graph destroy");
++        ++cases;std::printf("QUAD BITWISE T=%d matrices=4 graph_nodes=%zu\n",n,nodes);
++    }
++    for(int j=0;j<M;++j){cudaFree(dw[j]);cudaFree(ref[j]);cudaFree(out[j]);}
++    cudaFree(dx);cudaStreamDestroy(st);
++    std::printf("QUAD CASES PASSED %d/8\n",cases);
++    return cases==8?0:1;
++}
++
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
++    if(argc==2 && std::string(argv[1])=="--qsa-quad") {setvbuf(stdout,nullptr,_IONBF,0);return qsa_quad_check();}
+     bool selftest = false;
+     for (int i = 1; i < argc; ++i) {
+         if (std::string(argv[i]) == "--selftest") selftest = true;
+diff --git a/tests/kernels/cpu/sm86_auto_policy_test.cpp b/tests/kernels/cpu/sm86_auto_policy_test.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/kernels/cpu/sm86_auto_policy_test.cpp
+@@ -0,0 +1,26 @@
++#include "../../../src/models/qwen4exp/load/sm86_auto_policy.hpp"
++#include <cstdio>
++using namespace basalt::models::qwen4exp::hw_auto;
++int main() {
++    int n=0;
++    auto ck=[&](bool v){++n;if(!v)std::fprintf(stderr,"FAIL case %d\n",n);return v;};
++    bool ok=true;
++    Memory m{22*GiB,32*GiB,24*GiB,true};
++    ok=ck(compact_chunk(m,8*GiB,3*GiB,8192,8192)==1024)&&ok;
++    m.commit_free=17*GiB;
++    ok=ck(compact_chunk(m,8*GiB,3*GiB,8192,8192)==512)&&ok;
++    m.commit_free=12*GiB;
++    ok=ck(compact_chunk(m,8*GiB,3*GiB,8192,8192)==256)&&ok;
++    ok=ck(compact_chunk(m,8*GiB,3*GiB,128,8192)==128)&&ok;
++    ok=ck(compact_chunk(m,8*GiB,3*GiB,8192,128)==128)&&ok;
++    ok=ck(cache_budget(m,9*GiB,3*GiB,2*GiB,1*GiB)==6*GiB)&&ok;
++    m.commit_free=4*GiB;
++    ok=ck(cache_budget(m,9*GiB,3*GiB,2*GiB,1*GiB)==0)&&ok;
++    m.commit_known=false;
++    ok=ck(cache_budget(m,9*GiB,3*GiB,2*GiB,1*GiB)==9*GiB)&&ok;
++    ok=ck(host_prompt_bytes(512,2048)==8*MiB)&&ok;
++    ok=ck(host_prompt_bytes(0,2048)==0)&&ok;
++    ok=ck(sum(UINT64_MAX,1)==UINT64_MAX)&&ok;
++    if(ok)std::printf("SM86_AUTO_POLICY_PASS %d cases\n",n);
++    return ok?0:1;
++}
+diff --git a/tests/kernels/dense_ops_parity.cpp b/tests/kernels/dense_ops_parity.cpp
+--- a/tests/kernels/dense_ops_parity.cpp
++++ b/tests/kernels/dense_ops_parity.cpp
+@@ -67,10 +67,55 @@
+ 
+ }  // namespace
+ 
+-int main() {
++int main(int argc, char** argv) {
+     int n_dev = 0;
+     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return 77;
+     cudaStreamCreate(&S);
++    if (argc > 1 && std::strcmp(argv[1], "--q4-selector") == 0) {
++        using namespace basalt::kernels;
++        constexpr int V=128, R=256, K=16, P=7;
++        auto make = [&](std::vector<uint16_t>& f) {
++            std::vector<uint16_t> q((size_t)V*R/32*9);
++            f.resize((size_t)V*R);
++            for (size_t b=0;b<f.size()/32;++b) {
++                q[b*9]=0x2400; // 1/64, exactly representable
++                auto* c=reinterpret_cast<uint8_t*>(&q[b*9+1]);
++                for (int j=0;j<16;++j) {
++                    const int a=rng()%16, z=rng()%16;
++                    c[j]=(uint8_t)(a|(z<<4));
++                    f[b*32+j]=bf((a-8)/64.f);
++                    f[b*32+j+16]=bf((z-8)/64.f);
++                }
++            }
++            return q;
++        };
++        std::vector<uint16_t> fp,fs;
++        auto qp=make(fp), qs=make(fs);
++        auto h=randn(P*R);
++        std::vector<float> lp(P*kLogprobStride,0.f);
++        for(int p=0;p<P;++p) for(int k=0;k<K;++k) {
++            const int32_t id=(int32_t)(rng()%V);
++            std::memcpy(&lp[p*kLogprobStride+2+2*k],&id,4);
++            lp[p*kLogprobStride+3+2*k]=-0.1f*k;
++        }
++        auto* dl=up(lp); auto* dh=up(h); auto* dfp=up(fp); auto* dfs=up(fs);
++        auto* dqp=up(qp); auto* dqs=up(qs); auto* da=up(std::vector<int32_t>{17});
++        int32_t* ids=nullptr; float* conf=nullptr;
++        cudaMalloc(&ids,P*4); cudaMalloc(&conf,P*4);
++        candidate_path(dl,kLogprobStride,K,dh,dfp,dfs,R,da,P,ids,conf,{},S);
++        auto refi=down(ids,P); auto refc=down(conf,P);
++        candidate_path(dl,kLogprobStride,K,dh,dqp,dqs,R,da,P,ids,conf,{},S,nullptr,nullptr,nullptr,{nullptr,nullptr,nullptr,true});
++        auto qi=down(ids,P); auto qc=down(conf,P);
++        bool ok=refi==qi && std::memcmp(refc.data(),qc.data(),P*4)==0;
++        std::vector<int32_t> col(V,-1);
++        col[17]=0;
++        auto* dc=up(col);
++        candidate_path(dl,kLogprobStride,K,dh,dqp+17*R/32*9,dqs+17*R/32*9,R,da,P,ids,conf,{},S,nullptr,nullptr,nullptr,{dc,dqp,dqs,true});
++        auto si=down(ids,P); auto sc=down(conf,P);
++        ok=ok && refi==si && std::memcmp(refc.data(),sc.data(),P*4)==0;
++        std::printf("Q4 selector full + shortlist vs exact BF16: %s\n",ok?"PASS":"FAIL");
++        return ok?0:1;
++    }
+     const int H = 5120, FF = 17408, T = 8;
+     {   // rms_norm_rows into a strided output
+         auto x = randn((size_t) T * H), w = randn(H, 0.2f);
+diff --git a/tests/kernels/exl3_gpu_parity.cpp b/tests/kernels/exl3_gpu_parity.cpp
+--- a/tests/kernels/exl3_gpu_parity.cpp
++++ b/tests/kernels/exl3_gpu_parity.cpp
+@@ -588,14 +588,14 @@
+ // Multi-rate v8 bundled dispatch (`exl3_expert_grouped_v8`): mixed PAIR1 experts spanning KIND=1 (N<=42) and
+ // KIND=2 (N>=44), distinct (gu_type, d_type) pairs, and both NARROW (nc<=4) and wide (nc=6) entry counts
+ // must match separate `exl3_expert_grouped` calls bit-for-bit.
+-int pair_v8_grouped_check(cudaStream_t s) {
++int pair_v8_grouped_check(cudaStream_t s, int H = exl3_reference::H, int FF = exl3_reference::FF) {
+     constexpr int kG = 8, kT = 6;
+     constexpr int kGuN[kG] = {24, 26, 40, 42, 44, 50, 56, 64};
+     constexpr int kDnN[kG] = {26, 24, 42, 40, 56, 44, 64, 50};   // mixed KIND=1/KIND=2 and cross-paired gu/down rates
+     constexpr float kLim = 10.0f;
+     std::mt19937 rng(777);
+-    std::vector<float> x;
+-    inputs(x, kT, rng);
++    std::vector<float> x((size_t) kT * H);
++    for (auto& v : x) v = std::uniform_real_distribution<float>(-1.f, 1.f)(rng);
+     const size_t vec_bytes = cpu::exl3_vec_bytes(H, FF);
+ 
+     std::vector<cpu::NativeFmt> fmts(kG);
+@@ -603,10 +603,20 @@
+     std::vector<std::vector<uint8_t>> h_blobs(kG);
+     std::vector<uint8_t*> d_blobs(kG, nullptr);
+     for (int g = 0; g < kG; ++g) {
+-        if (!fmt_pair_of(kGuN[g], fmts[g], kDnN[g])) return 1;
++        std::string err;
++        if (!cpu::native_fmt(pair_type(kGuN[g]), pair_type(kDnN[g]), H, FF, fmts[g], err)) return 1;
+         lays[g] = k::exl3_expert_layout(fmts[g].gu_type, fmts[g].d_type, H, FF);
+         h_blobs[g].resize(fmts[g].bytes);
+-        random_blob(fmts[g], h_blobs[g].data(), rng);
++        // The helper's old scale-vector lengths were fixed at 2560/640.
++        const size_t tr = fmts[g].bytes - fmts[g].tail;
++        for (size_t i = 0; i < tr; ++i) h_blobs[g][i] = (uint8_t)rng();
++        uint8_t* v = h_blobs[g].data() + tr;
++        const int lens[6] = {H, FF, H, FF, FF, H};
++        for (int m = 0; m < 6; ++m)
++            for (int i = 0; i < lens[m]; ++i, v += 2)
++                put_f16(v, (rng() & 1 ? -1.f : 1.f) * (m % 2 ?
++                    std::uniform_real_distribution<float>(0.6f,1.6f)(rng) :
++                    std::uniform_real_distribution<float>(0.004f,0.02f)(rng)));
+         CK(cudaMalloc(&d_blobs[g], fmts[g].bytes));
+         CK(cudaMemcpy(d_blobs[g], h_blobs[g].data(), fmts[g].bytes, cudaMemcpyHostToDevice));
+     }
+@@ -722,6 +732,12 @@
+ int main(int argc, char** argv) {
+     cudaStream_t s;
+     CK(cudaStreamCreate(&s));
++    if (argc > 1 && std::string(argv[1]) == "--sm86-a3b") {
++        std::printf("STQ mixed-rate A3B 2048x512: separate, bundled and device-planned paths\n");
++        const int rc = pair_v8_grouped_check(s, 2048, 512);
++        cudaStreamDestroy(s);
++        return rc;
++    }
+     if (argc > 1 && std::string(argv[1]) == "--bench") {
+         cudaDeviceProp p;
+         CK(cudaGetDeviceProperties(&p, 0));
+diff --git a/tests/kernels/i8_gemm_epilogue_test.cpp b/tests/kernels/i8_gemm_epilogue_test.cpp
+--- a/tests/kernels/i8_gemm_epilogue_test.cpp
++++ b/tests/kernels/i8_gemm_epilogue_test.cpp
+@@ -404,7 +404,66 @@
+ 
+ }  // namespace
+ 
++static int sm86_quick() {
++    std::mt19937 rng(86);
++    int failed=0, checks=0;
++    for (auto shape : {std::pair<int,int>{128,128},{512,512},{2048,2048},{8192,2048},{256,8192},{8192,256}}) {
++        const int R=shape.first,K=shape.second,R2=128,ld=R+R2+16;
++        Pool pool;
++        void* w=pool.get(i8::plane_bytes(R,K));
++        void* w2=pool.get(i8::plane_bytes(R2,K));
++        fill_plane(w,R,K,rng); fill_plane(w2,R2,K,rng);
++        for (int T : {9,17,32,33,63,128,257}) {
++            Pool step;
++            void* a=step.get(i8::plane_bytes(T,K));
++            fill_plane(a,T,K,rng);
++            for (auto epi : {i8::Epilogue::Store,i8::Epilogue::Add,i8::Epilogue::StoreBF16}) {
++                const bool bf=epi==i8::Epilogue::StoreBF16;
++                const size_t bpe=bf?2:4, bytes=(size_t)T*ld*bpe;
++                auto* y0=static_cast<uint8_t*>(step.get(bytes));
++                auto* y1=static_cast<uint8_t*>(step.get(bytes));
++                std::vector<uint8_t> init(bytes,0);
++                if (epi==i8::Epilogue::Add) {
++                    std::vector<float> f((size_t)T*ld);
++                    for(auto& x:f)x=(float)((int)(rng()%2001)-1000)*0.0001f;
++                    std::memcpy(init.data(),f.data(),bytes);
++                }
++                CK(cudaMemcpy(y0,init.data(),bytes,cudaMemcpyHostToDevice));
++                CK(cudaMemcpy(y1,init.data(),bytes,cudaMemcpyHostToDevice));
++                i8::Segment ref[2]={{w,R,y0,ld,nullptr},{w2,R2,y0+R*bpe,ld,i8::plane_scales(w2,R2,K)}};
++                i8::Segment mma[2]={{w,R,y1,ld,nullptr},{w2,R2,y1+R*bpe,ld,i8::plane_scales(w2,R2,K)}};
++                if(i8::route(mma,2,K,T,epi,0).bt!=32){std::printf("FAIL: MMA route not selected\n");return 1;}
++                i8::gemv_segmented(ref,2,K,a,T,epi,nullptr);
++                i8::gemm_segmented(mma,2,K,a,T,epi,nullptr);
++                CK(cudaDeviceSynchronize());
++                std::vector<uint8_t> h0(bytes),h1(bytes);
++                CK(cudaMemcpy(h0.data(),y0,bytes,cudaMemcpyDeviceToHost));
++                CK(cudaMemcpy(h1.data(),y1,bytes,cudaMemcpyDeviceToHost));
++                int diff=0;
++                for(size_t i=0;i<bytes;i+=bpe)diff+=std::memcmp(h0.data()+i,h1.data()+i,bpe)!=0;
++                ++checks; failed+=diff!=0;
++                std::printf("%s R=%d+%d K=%d T=%d epi=%d bit_diffs=%d\n",diff?"FAIL":"ok",R,R2,K,T,(int)epi,diff);
++                if (diff) return 1;
++                if(epi==i8::Epilogue::Store && (T==32||T==128||T==257) && R>=2048) {
++                    cudaEvent_t e0,e1;CK(cudaEventCreate(&e0));CK(cudaEventCreate(&e1));
++                    float ms[2]={};
++                    for(int mode=0;mode<2;++mode) {
++                        auto call=[&](){if(mode)i8::gemm_segmented(mma,2,K,a,T,epi,nullptr);else i8::gemv_segmented(ref,2,K,a,T,epi,nullptr);};
++                        call();CK(cudaDeviceSynchronize());CK(cudaEventRecord(e0));
++                        for(int j=0;j<5;++j)call();
++                        CK(cudaEventRecord(e1));CK(cudaEventSynchronize(e1));CK(cudaEventElapsedTime(&ms[mode],e0,e1));
++                    }
++                    std::printf("BENCH R=%d+%d K=%d T=%d DP4A_us=%.2f MMA_us=%.2f speedup=%.3f\n",R,R2,K,T,ms[0]*200,ms[1]*200,ms[0]/ms[1]);
++                    CK(cudaEventDestroy(e0));CK(cudaEventDestroy(e1));
++                }
++            }
++        }
++    }
++    std::printf("SM86_I8_QUICK checks=%d failures=%d\n",checks,failed);
++    return failed?1:0;
++}
+ int main(int argc, char** argv) {
++    if (argc==2 && std::strcmp(argv[1],"--sm86-quick")==0) return sm86_quick();
+     int stress = 100;
+     bool bench = false, stress_given = false, bad_args = false;
+     for (int i = 1; i < argc; ++i) {
+diff --git a/tests/kernels/window_gemm_parity.cpp b/tests/kernels/window_gemm_parity.cpp
+--- a/tests/kernels/window_gemm_parity.cpp
++++ b/tests/kernels/window_gemm_parity.cpp
+@@ -359,6 +359,63 @@
+     }
+     const bool ok = worst < 1e-2 && diff == 0;   // each weight rounds to bf16 (code x bf16 scale)
+     std::printf("%-24s vs double (bf16 weights): %.3g; rows bitwise across T: %s%s\n", "Q8 5120x5120", worst, diff ? "NO" : "yes",
++                ok ? "" : "  FAIL");
++    if (!ok) ++fails;
++    cudaFree(d_blk); cudaFree(d_pl); cudaFree(d_x); cudaFree(act); cudaFree(d_y); cudaFree(d_y2);
++}
++
++void parity_q4(int64_t rows, int64_t K) {
++    std::vector<uint8_t> blk((size_t) rows * K / 32 * 18);
++    std::normal_distribution<float> nd;
++    for (size_t b = 0; b < blk.size() / 18; ++b) {
++        const __half d = __float2half(0.01f * (1.0f + 0.5f * nd(rng)));
++        std::memcpy(&blk[b * 18], &d, 2);
++        for (int k = 0; k < 16; ++k) blk[b * 18 + 2 + k] = (uint8_t) (rng() % 256);
++    }
++    uint8_t* d_blk = up(blk);
++    uint8_t* d_pl;
++    cudaMalloc(&d_pl, blk.size());
++    wg::q4_planes(d_blk, rows, K, d_pl, nullptr);
++    const auto x = make_x(K);
++    float* d_x = up(x);
++    void* act;
++    cudaMalloc(&act, wg::act_bytes(K));
++    float *d_y, *d_y2;
++    cudaMalloc(&d_y, (size_t) R * rows * 4);
++    cudaMalloc(&d_y2, (size_t) R * rows * 4);
++    wg::pack(d_x, K, K, R, act, nullptr);
++    wg::Call c;
++    c.fmt = wg::Format::Q4;
++    c.K = K;
++    c.m[0] = {d_pl, rows, nullptr, d_y, rows};
++    need(c);
++    wg::gemm(c, act, R, ws, nullptr);
++    const auto y = down(d_y, (size_t) R * rows);
++    const auto hx = bf16_rows(act, (size_t) R * K);
++    double worst = 0;
++    for (int t = 0; t < R; ++t)
++        for (int64_t r = 0; r < rows; r += 7) {
++            double sum = 0, sa = 0;
++            for (int64_t k = 0; k < K; ++k) {
++                const size_t b = ((size_t) r * K + k) / 32;
++                __half d;
++                std::memcpy(&d, &blk[b * 18], 2);
++                const double w = (double) ((int)((blk[b * 18 + 2 + k % 16] >> ((k % 32 >= 16) ? 4 : 0)) & 15) - 8) * (double) __half2float(d);
++                sum += w * hx[(size_t) t * K + k];
++                sa += std::fabs(w * hx[(size_t) t * K + k]);
++            }
++            if (!std::isfinite(y[(size_t) t * rows + r])) worst = 1e9;
++            else worst = std::max(worst, std::fabs(y[(size_t) t * rows + r] - sum) / std::max(sa, 1e-30));
++        }
++    int diff = 0;
++    for (int T : {1, 5, 8, 9, 16, 17, 32}) {
++        cudaMemset(d_y2, 0, (size_t) R * rows * 4);
++        c.m[0].y = d_y2;
++        wg::gemm(c, act, T, ws, nullptr);
++        diff += std::memcmp(down(d_y2, (size_t) T * rows).data(), y.data(), (size_t) T * rows * 4) != 0;
++    }
++    const bool ok = worst < 1e-2 && diff == 0;   // each weight rounds to bf16 (code x bf16 scale)
++    std::printf("%-24s vs double (bf16 weights): %.3g; rows bitwise across T: %s%s\n", "Q4_0 drafter projection", worst, diff ? "NO" : "yes",
+                 ok ? "" : "  FAIL");
+     if (!ok) ++fails;
+     cudaFree(d_blk); cudaFree(d_pl); cudaFree(d_x); cudaFree(act); cudaFree(d_y); cudaFree(d_y2);
+@@ -793,6 +850,12 @@
+ int main(int argc, char** argv) {
+     int n = 0;
+     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
++    if (argc > 1 && std::strcmp(argv[1], "--q4-drafter") == 0) {
++        parity_q4(257, 2048);
++        parity_q4(256, 6144);
++        parity_q4(256, 10240);
++        return fails ? 1 : 0;
++    }
+     if (argc > 1 && std::strcmp(argv[1], "--bench27") == 0) {
+         bench_call("FP4 GDN qkv 10240x5120", wg::Format::Nvfp4, 10240, 5120, false);
+         bench_call("FP4 out 5120x6144", wg::Format::Nvfp4, 5120, 6144, false);
+diff --git a/tests/models/qwen4exp/kernels/kv_hybrid_parity.cpp b/tests/models/qwen4exp/kernels/kv_hybrid_parity.cpp
+--- a/tests/models/qwen4exp/kernels/kv_hybrid_parity.cpp
++++ b/tests/models/qwen4exp/kernels/kv_hybrid_parity.cpp
+@@ -14,6 +14,7 @@
+ #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+ #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+ #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
++#include "basalt/models/qwen4exp/shape.hpp"
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -74,9 +75,13 @@
+ }
+ }  // namespace
+ 
+-int main() {
++int main(int argc, char** argv) {
++    if (argc > 1 && std::strcmp(argv[1], "--a3b") == 0)
++        basalt::models::qwen4exp::active_shape_index_ref() = basalt::models::qwen4exp::kA3bShape;
+     std::printf("=== Running kv_hybrid_parity test ===\n");
+     k::QsaShapes s = k::qsa_real_shapes();
++    s.n_head = basalt::models::qwen4exp::active_shape().heads;
++    s.idx_dim = basalt::models::qwen4exp::active_shape().idx_dim;
+     s.page_size = 64;
+     const int H = (int) s.n_head_kv, D = (int) s.head_dim, P = (int) s.page_size, G = D / k::KV_Q8_GROUP;
+     const int QH = (int) s.n_head, PER = QH / H;   // query heads per KV head
+@@ -306,6 +311,45 @@
+                     per_q[i] = std::max(per_q[i], e);
+                 }
+             }
++        // The same selected rows through the proposed TC verifier path.
++        float* tc = dalloc<float>((size_t)nq * QH * D);
++        float* solo_tc = dalloc<float>((size_t)nq * QH * D);
++        cudaStream_t stream;
++        ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "tc stream");
++        bool tcok = k::qsa_prompt_attn_batch(d_q2, pools, d_ids2, d_steps2, cells, s, tc, nq, stream);
++        for (int i=0; i<nq && tcok; ++i)
++            tcok = k::qsa_prompt_attn_batch(d_q2 + (size_t)i*QH*D, pools, d_ids2 + (size_t)i*cells,
++                d_steps2 + i*k::kStepCount, cells, s, solo_tc + (size_t)i*QH*D, 1, stream);
++        ck(cudaStreamSynchronize(stream), "tc width sync");
++        std::vector<float> batch((size_t)nq*QH*D), solo(batch.size()), replay(batch.size());
++        ck(cudaMemcpy(batch.data(), tc, batch.size()*4, cudaMemcpyDeviceToHost), "tc batch");
++        ck(cudaMemcpy(solo.data(), solo_tc, solo.size()*4, cudaMemcpyDeviceToHost), "tc solo");
++        tcok = tcok && std::memcmp(batch.data(), solo.data(), batch.size()*4)==0;
++        // CUDA graph capture and replay after warmup: graph addresses must stay fixed.
++        if (tcok) {
++            cudaGraph_t graph = nullptr; cudaGraphExec_t exec = nullptr;
++            ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "tc capture begin");
++            tcok = k::qsa_prompt_attn_batch(d_q2, pools, d_ids2, d_steps2, cells, s, tc, nq, stream);
++            ck(cudaStreamEndCapture(stream, &graph), "tc capture end");
++            ck(cudaGraphInstantiate(&exec, graph, 0), "tc graph instantiate");
++            ck(cudaGraphLaunch(exec, stream), "tc graph launch");
++            ck(cudaStreamSynchronize(stream), "tc graph sync");
++            ck(cudaMemcpy(replay.data(), tc, replay.size()*4, cudaMemcpyDeviceToHost), "tc replay");
++            tcok = tcok && std::memcmp(batch.data(), replay.data(), batch.size()*4)==0;
++            cudaGraphExecDestroy(exec); cudaGraphDestroy(graph);
++        }
++        k::fwht256_inplace_cuda(tc, (int64_t)nq*QH, stream);
++        ck(cudaStreamSynchronize(stream), "tc rotated output");
++        ck(cudaMemcpy(batch.data(), tc, batch.size()*4, cudaMemcpyDeviceToHost), "tc output");
++        double tcerr=0;
++        for (size_t i=0;i<batch.size();++i) {
++            if (!std::isfinite(batch[i])) tcok=false;
++            tcerr=std::max(tcerr,(double)std::fabs(batch[i]-h_at2[i]));
++        }
++        tcok=tcok && tcerr < 1e-2;
++        std::printf("K8V4 TC verify width + graph replay, vs scalar decode max %.3g: %s\n",tcerr,tcok?"PASS":"FAIL");
++        if (!tcok) g_fail=1;
++        cudaStreamDestroy(stream); cudaFree(tc); cudaFree(solo_tc);
+         const bool bok = max_b < 5e-3;
+         std::printf("       (per-query max: q0 %.2e, q1 %.2e)\n", per_q[0], per_q[1]);
+         std::printf("[4/4] mode-3 BATCHED attention (verify's form): %s (vs dequant ref %.2e)\n",
+diff --git a/tests/models/qwen4exp/kernels/mid_chain_parity.cpp b/tests/models/qwen4exp/kernels/mid_chain_parity.cpp
+--- a/tests/models/qwen4exp/kernels/mid_chain_parity.cpp
++++ b/tests/models/qwen4exp/kernels/mid_chain_parity.cpp
+@@ -306,11 +306,11 @@
+     }
+     struct L3 { int ty; uint8_t *wq, *wz, *wo; K::DecRecArgs rec; };
+     std::vector<L3> ls;
+-    for (const int ty : {14, 8}) {
++    for (const int ty : {14, 8, 13}) {
+         L3 l{};
+         l.ty = ty;
+         l.wq = upload(rand_type_host(ty, (size_t) NQ * NB, rng)); l.wz = upload(rand_type_host(ty, (size_t) NZ * NB, rng));
+-        l.wo = upload(rand_type_host(ty, (size_t) NO * (ZV / 256), rng));
++        l.wo = upload(rand_type_host(ty == 13 ? 8 : ty, (size_t) NO * (ZV / 256), rng));
+         K::DecRecArgs& a = l.rec;
+         a.state = upload(randn((size_t) S * HV * S + (size_t) C * 3, 0.1f, rng));
+         a.conv_w = upload(randn((size_t) C * 4, 0.5f, rng));
+@@ -347,9 +347,10 @@
+     for (const L3& l : ls) {
+         auto margs = [&](int T, int grid) {
+             K::MidChainArgs a;
+-            a.ctas = grid; a.T = T; a.xq = xq; a.wq = l.wq; a.wz = l.wz; a.wo = l.wo; a.type_q = a.type_z = a.type_o = l.ty;
++            a.ctas = grid; a.T = T; a.xq = xq; a.wq = l.wq; a.wz = l.wz; a.wo = l.wo;
++            a.type_q = a.type_z = l.ty; a.type_o = l.ty == 13 ? 8 : l.ty;
+             a.rec = l.rec; a.bo = bo;
+-            a.out = K::mid_chain_out_exact(l.ty, l.wo, ZV, NO);
++            a.out = l.ty != 13 && K::mid_chain_out_exact(a.type_o, l.wo, ZV, NO);
+             return a;
+         };
+         const bool out = margs(1, 0).out;
+diff --git a/tests/models/qwen4exp/kernels/native_grouped_parity.cpp b/tests/models/qwen4exp/kernels/native_grouped_parity.cpp
+--- a/tests/models/qwen4exp/kernels/native_grouped_parity.cpp
++++ b/tests/models/qwen4exp/kernels/native_grouped_parity.cpp
+@@ -739,6 +739,242 @@
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
++
++    if(argc==2 && std::string(argv[1])=="--sm86-monomoe-bench") {
++        setvbuf(stdout,nullptr,_IONBF,0);
++        cudaStream_t st=nullptr;ck(cudaStreamCreate(&st),"mono bench stream");
++        std::mt19937 rng(316);
++        cudaEvent_t e0,e1;ck(cudaEventCreate(&e0),"event");ck(cudaEventCreate(&e1),"event");
++        auto& e=basalt::core::diagnostics().exp;
++        e["sm86_iq_gu2"]=e["sm86_iq_down8"]=1;
++        const int pairs[][2]={{16,22},{17,21},{18,21},{21,21},{22,21},{19,16},{29,21},{29,22}};
++        for(auto& p:pairs) for(int T:{1,4,8}) {
++            Setup S(p[0],p[1],2048,512,T,8,8,rng,st);
++            std::vector<std::vector<int>> plans={std::vector<int>(T*8,1),std::vector<int>(8,T)};
++            if(T>1) {
++                std::vector<int> mixed(4,T);mixed.insert(mixed.end(),4*T,1);plans.push_back(mixed);
++            }
++            for(size_t i=0;i<plans.size();++i) {
++                int ng=S.plan_sizes(plans[i],0,rng);
++                Layers Ls(S,ng);
++                ck(cudaDeviceSynchronize(),"bench setup ready");
++                cudaGraphExec_t ge[4]={};
++                for(int m=0;m<4;++m) {
++                    e["sm86_monomoe_gu"]=(m&1)?1:0;e["sm86_monomoe_down"]=(m&2)?1:0;
++                    e["sm86_monomoe_min_entries"]=4;
++                    ge[m]=make_graph(st,S,Ls,false,24,2);
++                }
++                std::vector<float> times[4];
++                // Rotate variant order each round to reduce clock/thermal bias.
++                for(int r=0;r<28;++r) for(int j=0;j<4;++j) {
++                    int m=(r+j)%4;float us=launch_us(st,ge[m],e0,e1);
++                    if(r>=8)times[m].push_back(us);
++                }
++                std::printf("MONO_BENCH %s/%s T=%d plan=%zu groups=%d base=%.3f gu=%.3f down=%.3f both=%.3f us\n",
++                    name_of(p[0]),name_of(p[1]),T,i,ng,median(times[0]),median(times[1]),median(times[2]),median(times[3]));
++                for(auto g:ge)ck(cudaGraphExecDestroy(g),"graph destroy");
++            }
++        }
++        e["sm86_monomoe_gu"]=e["sm86_monomoe_down"]=0;
++        cudaEventDestroy(e0);cudaEventDestroy(e1);cudaStreamDestroy(st);return 0;
++    }
++
++
++    if(argc==2 && std::string(argv[1])=="--sm86-monomoe") {
++        setvbuf(stdout,nullptr,_IONBF,0);
++        cudaStream_t st=nullptr;
++        ck(cudaStreamCreateWithFlags(&st,cudaStreamNonBlocking),"IQ A3B stream");
++        std::mt19937 rng(316);
++        const int pairs[][2]={{16,17},{16,21},{16,22},{17,17},{17,18},{17,21},{17,22},{18,18},{18,21},{19,16},{19,22},{21,17},{21,18},{21,21},{21,22},{22,18},{22,21},{22,22},{29,16},{29,17},{29,21},{29,22}};
++        auto flags=[](int mode) {
++            auto& e=basalt::core::diagnostics().exp;
++            e["sm86_iq_gu2"]=1.0;
++            e["sm86_iq_down8"]=1.0;
++            e["sm86_monomoe_gu"]=(mode&1)?1.0:0.0;
++            e["sm86_monomoe_down"]=(mode&2)?1.0:0.0;
++            k::native_grouped_set_v1(false);
++            k::native_grouped_set_gu2(2);
++        };
++        int cases=0;
++        for(const auto& pair:pairs) {
++            int pair_cases=0;
++            for(int mn : {1,4}) for(int T=1;T<=8;++T) {
++                basalt::core::diagnostics().exp["sm86_monomoe_min_entries"]=mn;
++                Setup S(pair[0],pair[1],2048,512,T,8,8,rng,st);
++                // Setup's synchronous uploads are on the default stream; explicitly
++                // finish them before using our non-blocking test stream.
++                ck(cudaDeviceSynchronize(),"setup ready");
++                const std::vector<std::vector<int>> plans={
++                    {},{T},std::vector<int>(8,T),std::vector<int>(8*T,1)
++                };
++                for(size_t p=0;p<plans.size();++p) {
++                    const int ng=S.plan_sizes(plans[p],0,rng);
++                    ck(cudaDeviceSynchronize(),"plan ready");
++                    const int entries=std::accumulate(plans[p].begin(),plans[p].end(),0);
++                    const int64_t gy=p%2?2:24; // stride and production-like grid
++                    auto reset=[&] {
++                        ck(cudaMemsetAsync(S.out,0xff,S.out_floats*4,st),"output poison");
++                        ck(cudaMemsetAsync(S.scr,0xa5,S.scr_bytes,st),"scratch poison");
++                    };
++                    auto read=[&] {
++                        ck(cudaStreamSynchronize(st),"IQ result ready");
++                        std::vector<uint32_t> v(S.out_floats);
++                        ck(cudaMemcpy(v.data(),S.out,v.size()*4,cudaMemcpyDeviceToHost),"download output");
++                        return v;
++                    };
++                    auto call=[&] {
++                        k::native_expert_grouped(S.L,S.ptr,S.start,S.n,S.dst,S.tok,S.cap,S.cap,S.xq,S.scr,S.out,st,gy);
++                    };
++                    flags(0);reset();call();const auto ref=read();
++                    // Every output row is either wholly finite or still poisoned.
++                    int written=0;
++                    for(uint32_t bits:ref) {
++                        if(bits==0xffffffffu) continue;
++                        float x;std::memcpy(&x,&bits,4);
++                        if(!std::isfinite(x)) {std::printf("IQ reference nonfinite\n");return 1;}
++                        ++written;
++                    }
++                    if(written!=entries*2048) {std::printf("IQ reference coverage %d != %d\n",written,entries*2048);return 1;}
++                    for(int mode=1;mode<=3;++mode) {
++                        flags(mode);reset();call();auto got=read();
++                        auto same=[&](const std::vector<uint32_t>& v,const char* path) {
++                            if(v==ref)return true;
++                            size_t diff=0;for(size_t i=0;i<v.size();++i)diff+=v[i]!=ref[i];
++                            std::printf("IQ DIFF %s/%s T=%d plan=%zu mode=%d %s %zu/%zu\n",
++                                        name_of(pair[0]),name_of(pair[1]),T,p,mode,path,diff,v.size());
++                            return false;
++                        };
++                        if(!same(got,"direct"))return 1;
++                        // Replay only the combined optimization. Each individual change
++                        // has already been compared in the direct calls above.
++                        if(mode==3) {
++                            cudaGraph_t graph=nullptr;cudaGraphExec_t exec=nullptr;
++                            ck(cudaStreamBeginCapture(st,cudaStreamCaptureModeThreadLocal),"IQ capture");
++                            call();
++                            ck(cudaStreamEndCapture(st,&graph),"IQ capture end");
++                            ck(cudaGraphInstantiateWithFlags(&exec,graph,0),"IQ instantiate");
++                            for(int rep=0;rep<2;++rep) {
++                                reset();ck(cudaGraphLaunch(exec,st),"IQ replay");
++                                if(!same(read(),"graph"))return 1;
++                            }
++                            ck(cudaGraphExecDestroy(exec),"IQ graph exec destroy");
++                            ck(cudaGraphDestroy(graph),"IQ graph destroy");
++                        }
++                        ++pair_cases;++cases;
++                    }
++                }
++            }
++            std::printf("MONOMOE BITWISE %s/%s: %d/192 direct cases; combined graph replays passed\n",
++                        name_of(pair[0]),name_of(pair[1]),pair_cases);
++        }
++        flags(0);cudaStreamDestroy(st);
++        std::printf("MONOMOE CASES %d/%zu\n",cases,sizeof(pairs)/sizeof(pairs[0])*192);
++        return cases==(int)(sizeof(pairs)/sizeof(pairs[0])*192)?0:1;
++    }
++
++    if(argc==2 && std::string(argv[1])=="--sm86-a3b-iq") {
++        setvbuf(stdout,nullptr,_IONBF,0);
++        cudaStream_t st=nullptr;
++        ck(cudaStreamCreateWithFlags(&st,cudaStreamNonBlocking),"IQ A3B stream");
++        std::mt19937 rng(316);
++        const int pairs[][2]={{16,17},{16,21},{16,22},{17,17},{17,18},{17,21},{17,22},{18,18},{18,21},{19,16},{19,22},{21,17},{21,18},{21,21},{21,22},{22,18},{22,21},{22,22},{29,16},{29,17},{29,21},{29,22}};
++        auto flags=[](int mode) {
++            auto& e=basalt::core::diagnostics().exp;
++            e["sm86_iq_gu2"]=(mode&1)?1.0:0.0;
++            e["sm86_iq_down8"]=(mode&2)?1.0:0.0;
++            k::native_grouped_set_v1(false);
++            k::native_grouped_set_gu2(2);
++        };
++        int cases=0;
++        for(const auto& pair:pairs) {
++            int pair_cases=0;
++            for(int T : {1,3,6,8}) {
++                Setup S(pair[0],pair[1],2048,512,T,8,8,rng,st);
++                // Setup's synchronous uploads are on the default stream; explicitly
++                // finish them before using our non-blocking test stream.
++                ck(cudaDeviceSynchronize(),"setup ready");
++                const std::vector<std::vector<int>> plans={
++                    {},{T},std::vector<int>(8,T),std::vector<int>(8*T,1)
++                };
++                for(size_t p=0;p<plans.size();++p) {
++                    const int ng=S.plan_sizes(plans[p],0,rng);
++                    ck(cudaDeviceSynchronize(),"plan ready");
++                    const int entries=std::accumulate(plans[p].begin(),plans[p].end(),0);
++                    const int64_t gy=p%2?2:24; // stride and production-like grid
++                    auto reset=[&] {
++                        ck(cudaMemsetAsync(S.out,0xff,S.out_floats*4,st),"output poison");
++                        ck(cudaMemsetAsync(S.scr,0xa5,S.scr_bytes,st),"scratch poison");
++                    };
++                    auto read=[&] {
++                        ck(cudaStreamSynchronize(st),"IQ result ready");
++                        std::vector<uint32_t> v(S.out_floats);
++                        ck(cudaMemcpy(v.data(),S.out,v.size()*4,cudaMemcpyDeviceToHost),"download output");
++                        return v;
++                    };
++                    auto call=[&] {
++                        k::native_expert_grouped(S.L,S.ptr,S.start,S.n,S.dst,S.tok,S.cap,S.cap,S.xq,S.scr,S.out,st,gy);
++                    };
++                    flags(0);reset();call();const auto ref=read();
++                    // Every output row is either wholly finite or still poisoned.
++                    int written=0;
++                    for(uint32_t bits:ref) {
++                        if(bits==0xffffffffu) continue;
++                        float x;std::memcpy(&x,&bits,4);
++                        if(!std::isfinite(x)) {std::printf("IQ reference nonfinite\n");return 1;}
++                        ++written;
++                    }
++                    if(written!=entries*2048) {std::printf("IQ reference coverage %d != %d\n",written,entries*2048);return 1;}
++                    for(int mode=1;mode<=3;++mode) {
++                        flags(mode);reset();call();auto got=read();
++                        auto same=[&](const std::vector<uint32_t>& v,const char* path) {
++                            if(v==ref)return true;
++                            size_t diff=0;for(size_t i=0;i<v.size();++i)diff+=v[i]!=ref[i];
++                            std::printf("IQ DIFF %s/%s T=%d plan=%zu mode=%d %s %zu/%zu\n",
++                                        name_of(pair[0]),name_of(pair[1]),T,p,mode,path,diff,v.size());
++                            return false;
++                        };
++                        if(!same(got,"direct"))return 1;
++                        // Replay only the combined optimization. Each individual change
++                        // has already been compared in the direct calls above.
++                        if(mode==3) {
++                            cudaGraph_t graph=nullptr;cudaGraphExec_t exec=nullptr;
++                            ck(cudaStreamBeginCapture(st,cudaStreamCaptureModeThreadLocal),"IQ capture");
++                            call();
++                            ck(cudaStreamEndCapture(st,&graph),"IQ capture end");
++                            ck(cudaGraphInstantiateWithFlags(&exec,graph,0),"IQ instantiate");
++                            for(int rep=0;rep<2;++rep) {
++                                reset();ck(cudaGraphLaunch(exec,st),"IQ replay");
++                                if(!same(read(),"graph"))return 1;
++                            }
++                            ck(cudaGraphExecDestroy(exec),"IQ graph exec destroy");
++                            ck(cudaGraphDestroy(graph),"IQ graph destroy");
++                        }
++                        ++pair_cases;++cases;
++                    }
++                }
++            }
++            std::printf("IQ A3B BITWISE %s/%s: %d/48 direct cases; combined graph replays passed\n",
++                        name_of(pair[0]),name_of(pair[1]),pair_cases);
++        }
++        flags(0);cudaStreamDestroy(st);
++        std::printf("IQ A3B CASES %d/%zu\n",cases,sizeof(pairs)/sizeof(pairs[0])*48);
++        return cases==(int)(sizeof(pairs)/sizeof(pairs[0])*48)?0:1;
++    }
++
++    if (argc == 2 && std::string(argv[1]) == "--iq4nl") {
++        cudaStream_t stream;
++        ck(cudaStreamCreate(&stream), "stream");
++        std::mt19937 rng(316);
++        if (!k::native_expert_supported(20, 20, 2048, 512) ||
++            k::native_expert_layout(20, 20, 2048, 512).bytes != 1769472) {
++            std::puts("IQ4_NL MTP expert layout: FAIL");return 1;
++        }
++        check(20, 20, 2048, 512, stream, rng);
++        check(20, 20, 2048, 512, stream, rng, 12);
++        cudaStreamDestroy(stream);
++        std::printf("IQ4_NL MTP grouped: %d failures\n",g_fail);
++        return g_fail ? 1 : 0;
++    }
+     bool do_bench = false, gu2 = false, do_glue = false, glue_one = false;
+     int glue_t = 3, glue_pool = 22, wide = 0, wide_type = 40, wide_phase = 0;
+     BenchOptions bo;
+diff --git a/tests/models/qwen4exp/kernels/q6k_head_parity.cpp b/tests/models/qwen4exp/kernels/q6k_head_parity.cpp
+--- a/tests/models/qwen4exp/kernels/q6k_head_parity.cpp
++++ b/tests/models/qwen4exp/kernels/q6k_head_parity.cpp
+@@ -5,6 +5,7 @@
+ // time.
+ //   q6k_head_parity [rows] [iters]
+ #include "basalt/kernels/native_mmvq.hpp"
++#include "basalt/ggml/ggml.h"
+ #include "basalt/models/qwen4exp/kernels/q5k_head.hpp"
+ #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
+ #include "basalt/kernels/sampler.hpp"
+@@ -20,6 +21,9 @@
+ #include <cstring>
+ #include <random>
+ #include <vector>
++#include <fstream>
++#include <cstdint>
++#include <limits>
+ 
+ namespace k = basalt::kernels;
+ 
+@@ -29,7 +33,225 @@
+ }
+ }  // namespace
+ 
++
++// Dedicated A3B path. Do not execute 2560-only proxy/top1 tests here.
++static int a3b_head_parity(int rows) {
++    constexpr int N=2048,MT=8,B=210,BP=8;
++    if(rows<=0||rows>248320)return 2;
++#ifdef _WIN32
++    _putenv_s("BASALT_SM86_Q6K_HEAD","1");
++#else
++    setenv("BASALT_SM86_Q6K_HEAD","1",1);
++#endif
++    std::mt19937 rng(86);
++    std::normal_distribution<float> nd(0.f,1.f);
++    const size_t bytes=(size_t)rows*BP*B;
++    std::vector<uint8_t> hw(bytes);
++    for(auto& x:hw)x=(uint8_t)rng();
++    for(size_t b=0;b<(size_t)rows*BP;++b) {
++        const __half h=__float2half(std::fabs(nd(rng))*.01f);
++        std::memcpy(hw.data()+b*B+208,&h,2);
++    }
++    std::vector<float> hx(MT*N);for(auto& x:hx)x=nd(rng);
++    void *w=nullptr,*xq=nullptr;float *x=nullptr,*a=nullptr,*b=nullptr;
++    ck(cudaMalloc(&w,bytes),"w");
++    ck(cudaMalloc(&xq,k::native_q8_1_bytes(N,MT)),"xq");
++    ck(cudaMalloc(&x,hx.size()*4),"x");ck(cudaMalloc(&a,(size_t)MT*rows*4),"a");
++    ck(cudaMalloc(&b,(size_t)MT*rows*4),"b");
++    cudaStream_t cs;ck(cudaStreamCreateWithFlags(&cs,cudaStreamNonBlocking),"stream");
++    ck(cudaMemcpyAsync(w,hw.data(),bytes,cudaMemcpyHostToDevice,cs),"upload w");
++    ck(cudaMemcpyAsync(x,hx.data(),hx.size()*4,cudaMemcpyHostToDevice,cs),"upload x");
++    k::native_quantize_q8_1(x,xq,N,MT,cs);
++    int fail=0,cases=0;
++    for(int T=1;T<=8;++T) {
++        if(!k::q6k_head_supported(N,T))return 2;
++        ck(cudaMemsetAsync(a,0xff,(size_t)T*rows*4,cs),"poison reference");
++        ck(cudaMemsetAsync(b,0xff,(size_t)T*rows*4,cs),"poison candidate");
++        k::native_mmvq(14,w,xq,a,N,rows,T,cs);
++        k::q6k_head_mmvq(w,xq,b,N,rows,T,cs);
++        auto equal=[&] {
++            ck(cudaStreamSynchronize(cs),"sync");
++            std::vector<float> ha((size_t)T*rows),hb(ha.size());
++            ck(cudaMemcpy(ha.data(),a,ha.size()*4,cudaMemcpyDeviceToHost),"download a");
++            ck(cudaMemcpy(hb.data(),b,hb.size()*4,cudaMemcpyDeviceToHost),"download b");
++            size_t bad=0;
++            for(size_t i=0;i<ha.size();++i)
++                bad+=!std::isfinite(ha[i])||!std::isfinite(hb[i])||std::memcmp(&ha[i],&hb[i],4)!=0;
++            if(bad)std::printf("A3B head differences %zu/%zu\n",bad,ha.size());
++            return bad==0;
++        };
++        bool ok=equal();++cases;fail+=!ok;
++        cudaGraph_t graph{};cudaGraphExec_t ge{};
++        ck(cudaStreamBeginCapture(cs,cudaStreamCaptureModeThreadLocal),"capture");
++        k::q6k_head_mmvq(w,xq,b,N,rows,T,cs);
++        ck(cudaStreamEndCapture(cs,&graph),"end capture");
++        ck(cudaGraphInstantiate(&ge,graph,0),"instantiate");
++        for(int i=0;i<2;++i) {
++            ck(cudaMemsetAsync(b,0xff,(size_t)T*rows*4,cs),"reset");
++            ck(cudaGraphLaunch(ge,cs),"launch");
++            const bool pass=equal();ok&=pass;++cases;fail+=!pass;
++        }
++        ck(cudaGraphExecDestroy(ge),"destroy exec");ck(cudaGraphDestroy(graph),"destroy graph");
++        std::printf("A3B Q6_K T=%d rows=%d %s\n",T,rows,ok?"BITWISE":"FAIL");
++    }
++    cudaStreamDestroy(cs);cudaFree(w);cudaFree(xq);cudaFree(x);cudaFree(a);cudaFree(b);
++    std::printf("A3B Q6_K head %d/%d failures\n",fail,cases);
++    return fail?1:0;
++}
++
++// Independent FP64 dot-product and probability oracle. FP16 source weights
++// are retained before Q6_K encoding; real GGUF tests use independently
++// dequantized Q6_K, never label the latter as unquantized original weights.
++struct HeadLimits {
++    double cosine,relrms,maxnorm,tv;
++};
++static bool head_metrics(const char* label,const double* ref,const float* got,
++                         int rows,int T,int col,HeadLimits limit) {
++    double aa=0,bb=0,ab=0,ee=0,maxabs=0;
++    int ia=0,ib=0;
++    for(int r=0;r<rows;++r) {
++        const double a=ref[r],b=got[r];
++        if(!std::isfinite(a)||!std::isfinite(b))return false;
++        aa+=a*a;bb+=b*b;ab+=a*b;ee+=(a-b)*(a-b);
++        maxabs=std::max(maxabs,std::fabs(a-b));
++        if(a>ref[ia])ia=r;
++        if(b>got[ib])ib=r;
++    }
++    const double cos=ab/std::max(std::sqrt(aa*bb),1e-30);
++    const double rms=std::sqrt(aa/rows),rel=std::sqrt(ee/std::max(aa,1e-30));
++    const double norm=maxabs/std::max(rms,1e-15);
++    double sa=0,sb=0;
++    for(int r=0;r<rows;++r) {
++        sa+=std::exp(ref[r]-ref[ia]);sb+=std::exp((double)got[r]-got[ib]);
++    }
++    double tv=0,dp=0;
++    for(int r=0;r<rows;++r) {
++        const double p=std::exp(ref[r]-ref[ia])/sa;
++        const double q=std::exp((double)got[r]-got[ib])/sb;
++        tv+=std::fabs(p-q);dp=std::max(dp,std::fabs(p-q));
++    }
++    tv*=.5;
++    double second=-std::numeric_limits<double>::infinity();
++    for(int r=0;r<rows;++r)if(r!=ia)second=std::max(second,ref[r]);
++    const double margin=ref[ia]-second;
++    // Do not demand identical top1 at an unresolved reference tie.
++    const bool top_ok=ia==ib || (margin<=2*maxabs && ref[ia]-ref[ib]<=2*maxabs);
++    const bool ok=cos>=limit.cosine && rel<=limit.relrms &&
++                  norm<=limit.maxnorm && tv<=limit.tv && top_ok;
++    std::printf("HEAD_NUM %s T=%d col=%d cos=%.9f relrms=%.7g maxabs=%.7g maxabs/rms=%.7g TV=%.7g maxprob=%.7g top1=%d/%d margin=%.7g %s\n",
++        label,T,col,cos,rel,maxabs,norm,tv,dp,ia,ib,margin,ok?"PASS":"FAIL");
++    return ok;
++}
++static int a3b_numeric_head(int rows,const char* path=nullptr,uint64_t off=0) {
++    constexpr int N=2048,MT=8;
++    if(rows<2||rows>248320)return 2;
++#ifdef _WIN32
++    _putenv_s("BASALT_SM86_Q6K_HEAD","1");
++#else
++    setenv("BASALT_SM86_Q6K_HEAD","1",1);
++#endif
++    const auto* tr=ggml_get_type_traits(GGML_TYPE_Q6_K);
++    if(!tr||!tr->to_float||(!path&&!tr->from_float_ref))return 2;
++    const size_t rb=ggml_row_size(GGML_TYPE_Q6_K,N);
++    if(rb!=1680)return 2;
++    std::vector<uint8_t> hw((size_t)rows*rb);
++    if(path) {
++        std::ifstream in(path,std::ios::binary);
++        in.seekg((std::streamoff)off);
++        if(!in.read(reinterpret_cast<char*>(hw.data()),(std::streamsize)hw.size())) {
++            std::fprintf(stderr,"Cannot read verified Q6_K output tensor\n");return 2;
++        }
++    }
++    std::mt19937 rng(860179);std::normal_distribution<float> nd(0.f,1.f);
++    std::vector<float> hx(MT*N),dense(N),decoded(N);
++    for(auto& x:hx)x=ggml_fp16_to_fp32(ggml_fp32_to_fp16(nd(rng)));
++    std::vector<double> oracle((size_t)MT*rows),original;
++    if(!path)original.resize((size_t)MT*rows);
++    // Real Q6_K head: reconstruct weights with independent CPU GGML decoder.
++    // Synthetic: encode a reproducible FP16 source matrix, compare both
++    // the reconstructed matrix and the pre-quantization FP16 source.
++    for(int r=0;r<rows;++r) {
++        auto* w=hw.data()+(size_t)r*rb;
++        if(!path) {
++            for(auto& x:dense)x=ggml_fp16_to_fp32(ggml_fp32_to_fp16(nd(rng)/std::sqrt((float)N)));
++            tr->from_float_ref(dense.data(),w,N);
++        }
++        tr->to_float(w,decoded.data(),N);
++        for(int t=0;t<MT;++t) {
++            const float* x=hx.data()+t*N;double q=0,o=0;
++            for(int i=0;i<N;++i) {
++                q+=(double)x[i]*decoded[i];
++                if(!path)o+=(double)x[i]*dense[i];
++            }
++            oracle[(size_t)t*rows+r]=q;
++            if(!path)original[(size_t)t*rows+r]=o;
++        }
++    }
++    void *w=nullptr,*xq=nullptr;float *x=nullptr,*a=nullptr,*b=nullptr;
++    ck(cudaMalloc(&w,hw.size()),"weights");
++    ck(cudaMalloc(&xq,k::native_q8_1_bytes(N,MT)),"xq");
++    ck(cudaMalloc(&x,hx.size()*4),"x");ck(cudaMalloc(&a,(size_t)MT*rows*4),"native logits");
++    ck(cudaMalloc(&b,(size_t)MT*rows*4),"candidate logits");
++    cudaStream_t cs;ck(cudaStreamCreateWithFlags(&cs,cudaStreamNonBlocking),"stream");
++    ck(cudaMemcpyAsync(w,hw.data(),hw.size(),cudaMemcpyHostToDevice,cs),"upload weights");
++    ck(cudaMemcpyAsync(x,hx.data(),hx.size()*4,cudaMemcpyHostToDevice,cs),"upload activations");
++    k::native_quantize_q8_1(x,xq,N,MT,cs);
++    int fail=0,checks=0;
++    // Fixed acceptance criteria before first run. Dequantized reference
++    // isolates Q8_1 activation rounding; FP16 source also includes Q6_K.
++    const HeadLimits deq={.9999,.012,.08,.04};
++    const HeadLimits fp16={.9995,.030,.15,.04};
++    for(int T=1;T<=8;++T) {
++        if(!k::q6k_head_supported(N,T))return 2;
++        ck(cudaMemsetAsync(a,0xff,(size_t)T*rows*4,cs),"poison native");
++        ck(cudaMemsetAsync(b,0xff,(size_t)T*rows*4,cs),"poison candidate");
++        k::native_mmvq(14,w,xq,a,N,rows,T,cs);
++        k::q6k_head_mmvq(w,xq,b,N,rows,T,cs);
++        ck(cudaStreamSynchronize(cs),"heads");
++        std::vector<float> ha((size_t)T*rows),hb(ha.size());
++        ck(cudaMemcpy(ha.data(),a,ha.size()*4,cudaMemcpyDeviceToHost),"download native");
++        ck(cudaMemcpy(hb.data(),b,hb.size()*4,cudaMemcpyDeviceToHost),"download candidate");
++        bool same=true;
++        for(size_t i=0;i<ha.size();++i)
++            same &= std::isfinite(ha[i])&&std::isfinite(hb[i])&&std::memcmp(&ha[i],&hb[i],4)==0;
++        ++checks;fail+=!same;
++        for(int t=0;t<T;++t) {
++            bool ok=head_metrics(path?"REAL_Q6K_DEQUANT":"SYNTH_Q6K_DEQUANT",
++                oracle.data()+(size_t)t*rows,hb.data()+(size_t)t*rows,rows,T,t,deq);
++            ++checks;fail+=!ok;
++            if(!path) {
++                ok=head_metrics("SYNTH_FP16_PREQUANT",original.data()+(size_t)t*rows,
++                                hb.data()+(size_t)t*rows,rows,T,t,fp16);
++                ++checks;fail+=!ok;
++            }
++        }
++        // Capture only the new kernel. The independent oracle must stay
++        // unchanged on replay, and every output must overwrite poison.
++        cudaGraph_t graph{};cudaGraphExec_t ge{};
++        ck(cudaStreamBeginCapture(cs,cudaStreamCaptureModeThreadLocal),"capture");
++        k::q6k_head_mmvq(w,xq,b,N,rows,T,cs);
++        ck(cudaStreamEndCapture(cs,&graph),"end");
++        ck(cudaGraphInstantiate(&ge,graph,0),"instantiate");
++        ck(cudaMemsetAsync(b,0xff,hb.size()*4,cs),"poison graph");
++        ck(cudaGraphLaunch(ge,cs),"replay");ck(cudaStreamSynchronize(cs),"replay done");
++        std::vector<float> replay(hb.size());
++        ck(cudaMemcpy(replay.data(),b,replay.size()*4,cudaMemcpyDeviceToHost),"read graph");
++        ++checks;fail+=std::memcmp(replay.data(),hb.data(),hb.size()*4)!=0;
++        cudaGraphExecDestroy(ge);cudaGraphDestroy(graph);
++    }
++    cudaStreamDestroy(cs);cudaFree(w);cudaFree(xq);cudaFree(x);cudaFree(a);cudaFree(b);
++    std::printf("HEAD_NUM %s rows=%d %d/%d failures\n",path?"REAL":"SYNTH_FP16",rows,fail,checks);
++    return fail?1:0;
++}
+ int main(int argc, char** argv) {
++    if(argc>=2 && !std::strcmp(argv[1],"--a3b-fp16"))
++        return a3b_numeric_head(argc>=3?std::atoi(argv[2]):8192);
++    if(argc==5 && !std::strcmp(argv[1],"--a3b-model"))
++        return a3b_numeric_head(std::atoi(argv[4]),argv[2],std::strtoull(argv[3],nullptr,10));
++
++    if(argc>=2 && !std::strcmp(argv[1],"--a3b"))
++        return a3b_head_parity(argc>=3?std::atoi(argv[2]):8192);
++
+     const int rows = argc > 1 ? std::atoi(argv[1]) : 248320;
+     const int iters = argc > 2 ? std::atoi(argv[2]) : 50;
+     const int n_in = 2560, MT = 8, blk = 210, bpr = n_in / 256;
+diff --git a/tests/models/qwen4exp/mtp_plan_bytes_test.cpp b/tests/models/qwen4exp/mtp_plan_bytes_test.cpp
+--- a/tests/models/qwen4exp/mtp_plan_bytes_test.cpp
++++ b/tests/models/qwen4exp/mtp_plan_bytes_test.cpp
+@@ -57,6 +57,19 @@
+     check(out == n + 4 * blob, "plan_bytes = the dense section + the experts' blobs");
+     const basalt::core::ModelGeometry d = basalt::core::MtpDrafter::draft_geometry(files, gg);
+     check(d.n_expert == 4, "draft_geometry counts the experts file's blobs");
++    const auto layout = dir / "experts.layout";
++    const uint64_t iqblob = 1769472;
++    {
++        std::ofstream f(layout);
++        f << "format native\ngu_type 20\nd_type 20\nn_expert 4\nn_embd 2048\nn_ff 512\nblob_bytes 1769472\n";
++    }
++    std::filesystem::resize_file(experts, 4 * iqblob);
++    files.expert_layout = basalt::core::FileRange(layout.string());
++    check(basalt::core::MtpDrafter::plan_bytes(files, gg, out, err), "native plan bytes");
++    check(out == n + 4 * iqblob, "native IQ4_NL size");
++    check(basalt::core::MtpDrafter::draft_geometry(files, gg).n_expert == 4, "native count, not Q2_0");
++    std::filesystem::resize_file(experts, 4 * iqblob - 1);
++    check(!basalt::core::MtpDrafter::plan_bytes(files, gg, out, err), "native truncated pack rejected");
+     std::printf("mtp_plan_bytes_test: %d checks ok (dense %llu + 4 x %llu = %llu bytes)\n", checks,
+                 (unsigned long long) n, (unsigned long long) blob, (unsigned long long) out);
+     return 0;

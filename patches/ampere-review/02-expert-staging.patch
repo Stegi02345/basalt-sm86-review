@@ -1,0 +1,1285 @@
+diff --git a/include/basalt/kernels/cpu/expert_layout.hpp b/include/basalt/kernels/cpu/expert_layout.hpp
+--- a/include/basalt/kernels/cpu/expert_layout.hpp
++++ b/include/basalt/kernels/cpu/expert_layout.hpp
+@@ -67,6 +67,15 @@
+     }
+ };
+ 
++inline constexpr int kQ4sNativeType=150;
++inline constexpr uint64_t kQ4sMaxSlot=(256ull+1024ull+8192ull*262ull+4096ull*262ull+511ull)&~255ull;
++inline bool q4s_layer(const ExpertLayout& lay,int64_t l) {
++    if(!lay.native||l<0||size_t(l)>=lay.fmt.size()||lay.has_per_expert(l))return false;
++    const auto& f=lay.fmt[size_t(l)];
++    return f.gu_type==kQ4sNativeType && f.up_type==kQ4sNativeType && f.d_type==kQ4sNativeType &&
++        f.n_embd==2048 && f.n_ff==512 && f.gu_act==kNativeActF32 &&
++        lay.blob_bytes(l)==f.bytes && f.bytes>=256 && f.bytes<=kQ4sMaxSlot && f.bytes%256==0;
++}
+ /// Whether this CPU (and its OS) runs the AVX-512 kernels (F, BW, VL, VNNI, VBMI, and BMI2).  Probed in a
+ /// file compiled without AVX-512, so asking is safe everywhere.
+ bool cpu_avx512_ok();
+diff --git a/include/basalt/models/qwen4exp/decode/sm86_iq_stage.hpp b/include/basalt/models/qwen4exp/decode/sm86_iq_stage.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/basalt/models/qwen4exp/decode/sm86_iq_stage.hpp
+@@ -0,0 +1,48 @@
++#pragma once
++// SM86 grouped device staging: narrowly scoped to the audited GSQ-RCO target formats.
++// This is NOT admission to the persistent/peer/glue DM_PAIRS kernels.
++#include "basalt/kernels/iq_kernels.hpp"
++#include "basalt/kernels/cpu/expert_layout.hpp"
++
++namespace basalt::kernels {
++inline bool sm86_iq_stage_pair(int gu, int down) noexcept {
++    switch (gu * 100 + down) {
++        case 16 * 100 + 17: return true;
++        case 16 * 100 + 21: return true;
++        case 16 * 100 + 22: return true;
++        case 17 * 100 + 17: return true;
++        case 17 * 100 + 18: return true;
++        case 17 * 100 + 21: return true;
++        case 17 * 100 + 22: return true;
++        case 18 * 100 + 18: return true;
++        case 18 * 100 + 21: return true;
++        case 19 * 100 + 16: return true;
++        case 19 * 100 + 22: return true;
++        case 21 * 100 + 17: return true;
++        case 21 * 100 + 18: return true;
++        case 21 * 100 + 21: return true;
++        case 21 * 100 + 22: return true;
++        case 22 * 100 + 18: return true;
++        case 22 * 100 + 21: return true;
++        case 22 * 100 + 22: return true;
++        case 29 * 100 + 16: return true;
++        case 29 * 100 + 17: return true;
++        case 29 * 100 + 21: return true; // Swift IQ3_S layer 1 (IQ1_M gate/up, IQ3_S down); grouped only
++        case 29 * 100 + 22: return true;
++        default: return false;
++    }
++}
++inline bool sm86_iq_stage_layer(const cpu::ExpertLayout& lay, int64_t l) {
++    if(cpu::q4s_layer(lay,l))return true;
++    if (!lay.native || l < 0 || (size_t) l >= lay.fmt.size() || lay.has_per_expert(l)) return false;
++    const auto& f = lay.fmt[(size_t) l];
++    if (f.n_embd != 2048 || f.n_ff != 512 || f.up_type != f.gu_type ||
++        f.gu_act == cpu::kNativeActF32 || !sm86_iq_stage_pair(f.gu_type, f.d_type) ||
++        !native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)) return false;
++    const auto L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
++    // The device kernel must consume exactly the native packed layout, with only outer slot padding permitted.
++    return f.gu_row == L.gu_row && f.up_row == L.up_row && f.d_row == L.d_row &&
++           f.up_off == L.up_off && f.down_off == L.down_off && f.bytes == L.bytes &&
++           lay.blob_bytes(l) >= L.bytes && lay.blob_bytes(l) % 16 == 0;
++}
++} // namespace basalt::kernels
+diff --git a/include/basalt/models/qwen4exp/kernels/dec_moe.hpp b/include/basalt/models/qwen4exp/kernels/dec_moe.hpp
+--- a/include/basalt/models/qwen4exp/kernels/dec_moe.hpp
++++ b/include/basalt/models/qwen4exp/kernels/dec_moe.hpp
+@@ -39,6 +39,10 @@
+     int32_t tok[kDmCap];
+     int32_t kind[kDmCap];            ///< 0 CUDA0's VRAM tier, 2 + the peers, -1 the CPU pool
+     unsigned long long ptr[kDmCap];
++    // Single-card staged experts: their own plan, disjoint from resident groups.
++    int32_t stage_count;
++    int32_t stage_start[kDmCap + 1], stage_dst[kDmCap], stage_tok[kDmCap];
++    unsigned long long stage_ptr[kDmCap];
+ };
+ 
+ struct DmRouteArgs {
+@@ -50,6 +54,8 @@
+     const uint8_t* cache_base = nullptr;
+     const unsigned long long* slot_off = nullptr;   ///< per-slot offsets (null: slot * blob)
+     long long blob = 0;
++    // Mapped source addresses, refreshed before graph replay; null keeps the legacy route.
++    const unsigned long long* stage_src = nullptr;
+     DmPlan* plan = nullptr;          ///< device
+     void* xq = nullptr;              ///< device: n_tok q8_1 rows (block_q8_1, n_embd / 32 per row)
+     DmRing* ring_m = nullptr;        ///< mapped: this ring's header
+@@ -82,6 +88,10 @@
+     /// for the layer's next window
+     unsigned int* pub_ctr = nullptr;
+     unsigned int pub_target = 0;
++    // SM86 native IQ: optional size-ordered group queue, and previous
++    // window's resident expert IDs (never retain mutable slot addresses).
++    bool mono_small_first = false;
++    int32_t* mono_last32 = nullptr;
+ };
+ /// Blocks dec_moe_route launches for `n_tok` rows (the arrival counter advances by this much).
+ int dec_moe_route_blocks(int n_tok, int n_embd);
+diff --git a/src/core/expert_source.cpp b/src/core/expert_source.cpp
+--- a/src/core/expert_source.cpp
++++ b/src/core/expert_source.cpp
+@@ -1,3 +1,7 @@
++#if BASALT_CUDA_CC == 86
++#include "q4s_blob_layout.hpp"
++#include "q4s_source.hpp"
++#endif
+ // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
+ #include "basalt/core/expert_source.hpp"
+ #include "basalt/core/load_progress.hpp"
+@@ -551,6 +555,26 @@
+     std::string map_err;
+     auto view_map = platform::MappedFile::open_ro(path, &map_err, mo);
+     if (!view_map) { err = "FileExpertSource: " + map_err; return false; }
++#if BASALT_CUDA_CC == 86
++    for(int64_t l=0;l<n_layers;++l)if(layout.fmt[size_t(l)].gu_type==150) {
++        if(!basalt::kernels::cpu::q4s_layer(layout,l)){err="Q4S: unsupported expert slot layout";return false;}
++        for(int64_t e=0;e<n_expert;++e) {
++            const auto* p=view_map->data()+layout.blob_offset(l,e);
++            strata::core::Q4sBlobHeader h;
++            std::memcpy(&h,p,sizeof(h));
++            if(h.layer!=uint32_t(l)||h.expert!=uint32_t(e)||h.sxd_off!=0||
++               !basalt::compat::q4s_blob_layout_ok(h,layout.blob_size(l,e),2048,512)) {
++                err="Q4S: invalid mapped expert header "+std::to_string(l)+":"+std::to_string(e);return false;
++            }
++            for(int i=0;i<512;++i) {
++                uint16_t x=uint16_t(p[256+2*i])|(uint16_t(p[257+2*i])<<8);
++                if((x&0x8000u)||!(x&0x7fffu)||(x&0x7c00u)==0x7c00u) {
++                    err="Q4S: invalid mapped S_xd scale";return false;
++                }
++            }
++        }
++    }
++#endif
+     // A plain descriptor for the prompt path's positional reads: the view stays read-only for the compute.  The
+     // bulk fills read it unbuffered through the loader.  A failure here is not fatal - the caller
+     // falls back to copying from the view.
+@@ -2160,13 +2184,38 @@
+     }
+     const int64_t blob = (int64_t) lay.max_blob;
+     const uint64_t want = lay.total;
++    bool direct_strata = false;
++#if BASALT_CUDA_CC == 86
++    basalt::compat::Q4sExpertSource q4s;
++    direct_strata = files_in.experts.whole() && path.size() >= 7 &&
++                    path.compare(path.size() - 7, 7, ".strata") == 0;
++    if (direct_strata) {
++        if (!shared_arena_file.empty()) {
++            err = "native Strata: shared expert arena is not supported"; return false;
++        }
++        if (!q4s.open(path, (int)n_layers, (int)n_expert, false, err)) return false;
++        for (int64_t l = 0; l < n_layers; ++l) {
++            if (lay.fmt[(size_t)l].gu_type != 150 || !lay.has_per_expert(l)) {
++                err = "native Strata: compact Q4S layout required"; return false;
++            }
++            for (int64_t e = 0; e < n_expert; ++e) {
++                const auto* h = q4s.header((int)l, (int)e);
++                const uint64_t need = (256ull + h->body_bytes + 255ull) & ~255ull;
++                if (lay.gu_type(l,e) != 150 || lay.up_type(l,e) != 150 ||
++                    lay.d_type(l,e) != 150 || lay.blob_size(l,e) != need) {
++                    err = "native Strata: directory/layout mismatch"; return false;
++                }
++            }
++        }
++    }
++#endif
+ 
+     // SIZE CHECK BEFORE THE ALLOCATION, not after.  A wrong file should name the two numbers rather than spend a
+     // minute of loading first.
+     {
+         if (!files_in.experts.exists()) { err = "ArenaExpertSource: cannot open " + path; return false; }
+         const uint64_t got = files_in.experts.size();
+-        if (got != want && got != want + (uint64_t) blob) {   // + one blob: a file padded for whole-slot copies
++        if (!direct_strata && got != want && got != want + (uint64_t) blob) {   // + one blob: a file padded for whole-slot copies
+             char buf[400];
+             std::snprintf(buf, sizeof buf,
+                           "ArenaExpertSource: %s is %llu B but %lld layers x %lld experts (blobs up to %lld B) "
+@@ -2234,6 +2283,27 @@
+               (why.empty() ? std::string{} : ": " + why);
+         return false;
+     }
++    const auto arena_t0 = std::chrono::steady_clock::now();
++    if (direct_strata) {
++#if BASALT_CUDA_CC == 86
++        for (int64_t l = 0; l < n_layers; ++l) {
++            for (int64_t e = 0; e < n_expert; ++e) {
++                const size_t slot = (size_t)lay.blob_size(l,e);
++                auto* dst = a->data() + (size_t)lay.blob_offset(l,e);
++                size_t written = 0;
++                if (!q4s.copy_blob_into((int)l,(int)e,dst,slot,written,err)) {
++                    delete a; return false;
++                }
++                std::memset(dst + written, 0, slot - written);
++            }
++        }
++        std::memset(a->data() + want, 0, (size_t)blob);
++        basalt::log::info("basalt generate", "native Strata: %lld compact experts loaded directly into RAM (%llu B)",
++                         (long long)(n_layers*n_expert),(unsigned long long)want);
++#else
++        delete a; err = "native Strata requires SM86"; return false;
++#endif
++    } else {
+     // read through the file cache, which a warm restart serves from
+     const int fd = basalt::platform::open_fd_utf8(path);
+     if (fd < 0) {
+@@ -2252,16 +2322,16 @@
+         arena_plan.add(it);
+     }
+     Loader arena_loader(std::max(threads, 1));
+-    const auto arena_t0 = std::chrono::steady_clock::now();
+     std::string read_err;
+     const bool read_ok = arena_loader.run(arena_plan, read_err);
+-    const double arena_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - arena_t0).count();
+     basalt::platform::close_fd(fd);
+     if (!read_ok) {
+         delete a;
+         err = "ArenaExpertSource: the expert load was refused: " + read_err;
+         return false;
+     }
++    }
++    const double arena_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - arena_t0).count();
+     arena_ = a;
+     base_ = a->data();
+     pinned_bytes_ = a->registered_bytes;
+diff --git a/src/kernels/cpu/expert_layout.cpp b/src/kernels/cpu/expert_layout.cpp
+--- a/src/kernels/cpu/expert_layout.cpp
++++ b/src/kernels/cpu/expert_layout.cpp
+@@ -242,6 +242,12 @@
+         }
+         NativeFmt f;
+         if (!native_fmt((int) gt, (int) dt, n_embd, n_ff, f, err, swiglu_limit, (int) ut)) return false;
++        if(f.gu_type==150) {
++            if(L.version<8||blob<256||blob>kQ4sMaxSlot||blob%256) {
++                err="Q4S: invalid native padded slot";return false;
++            }
++            f.bytes=blob;
++        }
+         L.fmt[(size_t) l] = f;
+         L.offset[(size_t) l] = off;
+         L.bytes[(size_t) l] = blob;
+@@ -294,6 +300,17 @@
+             }
+             NativeFmt f;
+             if (!native_fmt(x.gu, x.d, n_embd, n_ff, f, err, swiglu_limit, x.up)) return false;
++#if BASALT_CUDA_CC == 86
++            // Native Q4S's header defines each expert's codecs; the slot length
++            // is supplied by the validated container directory, not GGUF rows.
++            if (f.gu_type == 150) {
++                if (L.fmt[(size_t) l].gu_type != 150 || x.blob < 256 ||
++                    x.blob > kQ4sMaxSlot || x.blob % 256) {
++                    err = "Q4S: invalid compact expert slot"; return false;
++                }
++                f.bytes = x.blob;
++            }
++#endif
+             if (f.bytes != x.blob) {
+                 err = "expert layout: layer " + std::to_string(l) + " expert " + std::to_string(x.expert) + " blob is " +
+                       std::to_string(x.blob) + " B but its formats make " + std::to_string(f.bytes);
+diff --git a/src/kernels/cpu/native_expert.cpp b/src/kernels/cpu/native_expert.cpp
+--- a/src/kernels/cpu/native_expert.cpp
++++ b/src/kernels/cpu/native_expert.cpp
+@@ -1,3 +1,8 @@
++#if BASALT_CUDA_CC == 86
++#include "q4_moe_cpu.hpp"
++#include "q4s_blob_layout.hpp"
++#include "q4s_avx2_dispatch.hpp"
++#endif
+ // src/kernels/cpu/native_expert.cpp - native (GGUF-form) experts on the CPU through the extracted ggml dot products.
+ // See the header.  The activation quantizers and the row dot products here are ggml's (src/kernels/cpu/ggml), so an
+ // IQ expert computes what llama.cpp's CPU backend computes for it.
+@@ -14,6 +19,7 @@
+ #include "basalt/kernels/cpu/mxfp4_avx2.hpp"
+ #include "basalt/kernels/cpu/expert_layout.hpp"
+ #include "basalt/kernels/cpu/swiglu.hpp"
++#include <cstdlib>
+ #include "basalt/log.hpp"
+ #include "basalt/platform/compiler.hpp"
+ 
+@@ -197,6 +203,18 @@
+ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
+                 float swiglu_limit, int up_type) {
+     if (up_type < 0) up_type = gu_type;
++#if BASALT_CUDA_CC == 86
++    if(gu_type==150||d_type==150||up_type==150) {
++        if(gu_type!=150||d_type!=150||up_type!=150||n_embd!=2048||n_ff!=512||swiglu_limit!=0.f) {
++            err="Q4S: unsupported format, geometry or activation limit";return false;
++        }
++        f={};f.gu_type=f.d_type=f.up_type=150;
++        f.n_embd=n_embd;f.n_ff=f.n_ffk=n_ff;
++        f.gu_act=f.d_act=kNativeActF32;f.act_bytes=n_embd*4;f.h_bytes=n_ff*4;
++        // The layout loader supplies the validated padded stride.
++        f.bytes=0;return true;
++    }
++#endif
+     const bool pair = stq_pair_supported(gu_type) || stq_pair_supported(d_type);
+     if (exl3_supported(gu_type) || exl3_supported(d_type) || pair) {
+         if constexpr (platform::kArm64) {
+@@ -350,6 +368,9 @@
+ }  // namespace
+ 
+ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
++#if BASALT_CUDA_CC == 86
++    if(f.gu_type==150){strata::q4lite::cpu::fwht128(x,(float*)dst,(int)f.n_embd);return;}
++#endif
+     if (f.gu_act == kNativeActF32) {   // EXL3: transformed per expert, inside the row kernels
+         std::memcpy(dst, x, f.act_bytes);
+         return;
+@@ -358,6 +379,9 @@
+ }
+ 
+ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
++#if BASALT_CUDA_CC == 86
++    if(f.d_type==150){strata::q4lite::cpu::fwht128(h,(float*)dst,(int)f.n_ff);return;}
++#endif
+     if (f.d_act == kNativeActF32) {
+         std::memcpy(dst, h, f.h_bytes);
+         return;
+@@ -374,6 +398,26 @@
+ 
+ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
+                     int r0, int r1) {
++#if BASALT_CUDA_CC == 86
++    if(f.gu_type==150) {
++        strata::core::Q4sBlobHeader h;
++        std::memcpy(&h,blob,sizeof(h));
++        const auto* body=blob+256;
++        if(basalt::compat::q4s_avx2_enabled()) {
++            basalt::compat::q4s_avx2_gu(f,h,body,act,nt,ff,r0,r1);return;
++        }
++        const size_t rb=(f.n_embd/256)*strata::q4lite::sb_bytes(h.gu_code);
++        const auto* w=body+h.gu_off;
++        for(int ti=0;ti<nt;++ti)for(int r=r0;r<r1;++r) {
++            const float* x=(const float*)act[ti];
++            const float g=strata::q4lite::cpu::dot_row(h.gu_code,w+size_t(r)*rb,(int)f.n_embd,x);
++            const float u=strata::q4lite::cpu::dot_row(h.gu_code,w+size_t(r+f.n_ff)*rb,(int)f.n_embd,x);
++            const uint16_t scale=uint16_t(body[2*r])|(uint16_t(body[2*r+1])<<8);
++            ff[ti][r]=strata::q4lite::q4_swiglu(g,u,0.f,0)/strata::q4lite::cpu::half_to_float(scale);
++        }
++        return;
++    }
++#endif
+     if (exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type)) {
+         // no loader sets a softcap or limit on an EXL3 layer; the kernels have none, so this guards a caller bug
+         if (f.gate_softcap > 0.f || f.up_softcap > 0.f || f.swiglu_limit > 0.f || f.gelu) {
+@@ -394,6 +438,16 @@
+     static const bool cpu512 = avx512;
+     // only the NVFP4 rows below take the softcapped SwiGLU: a softcapped layer of another type takes the ggml dot
+     const bool soft = f.gate_softcap > 0.f || f.up_softcap > 0.f;
++    static const bool exact_iq = [] {
++        const char* v = std::getenv("BASALT_SM86_CPU_IQ_EXACT1");
++        return v && v[0] == '1' && v[1] == '\0';
++    }();
++    if (exact_iq && avx2 && !avx512 && !f.tail && f.n_embd > 0 && f.n_embd % 256 == 0 &&
++        f.gu_type == f.up_type &&
++        (f.gu_type == 16 || f.gu_type == 17 || f.gu_type == 18 || f.gu_type == 21 || f.gu_type == 22)) {
++        gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
++        return;
++    }
+     if (f.up_type != f.gu_type) {   // gate and up of two types: each half on its type's row kernel
+         if (f.swiglu_limit <= 0.f && f.tail == 0 && !soft && !f.gelu) {
+             if (avx512 && iq512_supported(f.gu_type) && iq512_supported(f.up_type)) {
+@@ -488,6 +542,20 @@
+ 
+ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
+                       int r0, int r1) {
++#if BASALT_CUDA_CC == 86
++    if(f.d_type==150) {
++        strata::core::Q4sBlobHeader h;
++        std::memcpy(&h,blob,sizeof(h));
++        if(basalt::compat::q4s_avx2_enabled()) {
++            basalt::compat::q4s_avx2_down(f,h,blob+256,hq,nt,out,r0,r1);return;
++        }
++        const size_t rb=(f.n_ff/256)*strata::q4lite::sb_bytes(h.dn_code);
++        const auto* w=blob+256+h.dn_off;
++        for(int ti=0;ti<nt;++ti)for(int r=r0;r<r1;++r)
++            out[ti][r]=strata::q4lite::cpu::dot_row(h.dn_code,w+size_t(r)*rb,(int)f.n_ff,(const float*)hq[ti]);
++        return;
++    }
++#endif
+     if (exl3_supported(f.d_type) || stq_pair_supported(f.d_type)) {
+         if (stq_pair_supported(f.d_type)) stq_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);
+         else exl3_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);
+diff --git a/src/kernels/cuda/gu2.cuh b/src/kernels/cuda/gu2.cuh
+--- a/src/kernels/cuda/gu2.cuh
++++ b/src/kernels/cuda/gu2.cuh
+@@ -328,7 +328,7 @@
+     float sA[NC], sB[NC];
+ #pragma unroll
+     for (int c = 0; c < NC; ++c) sA[c] = sB[c] = 0.0f;
+-    static_assert(KC == 80 || KC == 160, "a row is 2560 or 5120 values");
++    static_assert(KC == 64 || KC == 80 || KC == 160, "a row is 2048, 2560 or 5120 values");
+ #pragma unroll
+     for (int it = 0; it < KC / 32; ++it) {
+         const int k = lane + 32 * it;
+@@ -395,7 +395,7 @@
+             e += 3;
+         } else {
+             // 5120-value rows three entries at a time: the decode then fits kGu2MinBlocks' registers
+-            constexpr int kNC = KC == 160 ? 3 : 6;
++            constexpr int kNC = (KC == 160 || KC == 64) ? 3 : 6;
+             const int m = min(n, kNC);
+             rows2<TY, kNC, KC>(wr, rb, r, e, m, ent_tok, xq, dst, n_ff, grid, lane);
+             e += m;
+diff --git a/src/kernels/cuda/iq_kernels.cu b/src/kernels/cuda/iq_kernels.cu
+--- a/src/kernels/cuda/iq_kernels.cu
++++ b/src/kernels/cuda/iq_kernels.cu
+@@ -1,3 +1,6 @@
++#if BASALT_CUDA_CC == 86
++#include "../../../compat/q4s/engine/include/strata/kernels/q4s_expert.hpp"
++#endif
+ // src/kernels/cuda/iq_kernels.cu - see include/basalt/kernels/iq_kernels.hpp.
+ //
+ // The dot products (vec_dot_*_q8_1), the dequantizers and the q8_1 quantizer are transcribed from llama.cpp
+@@ -3133,7 +3136,7 @@
+ }
+ 
+ // the types dq_dispatch dequantizes; every host entry point accepts them for every role, and a down-only format
+-// (e.g. IQ4_NL, Q5_1) is refused as gate/up by native_expert_supported's gu_qk, not here
++// (e.g. Q5_1) is refused as gate/up by native_expert_supported's gu_qk, not here
+ bool is_iq(int t) {
+     return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 19 || t == 22 || t == 23 || t == 29 || t == 42 || t == 10 || t == 11 ||
+            t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 8 || t == 39 || t == 40 || t == 46;
+@@ -3273,11 +3276,25 @@
+ }
+ 
+ #include "gu2.cuh"
++#include "iq_swapab_sm86.cuh"
+ 
+ template<int TG>
+ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
+                float* gate, float* up, bool allow_mma, bool rows2 = false) {
++#if BASALT_CUDA_CC == 86
++    if constexpr (TG==16||TG==17||TG==18||TG==19||TG==21||TG==22||TG==29) {
++        if(allow_mma && !g_old_kernels && L.n_embd==2048 && L.n_ff==512 &&
++           L.up_type==TG && basalt::core::exp_flag("sm86_monomoe_gu",0)==1) {
++            const int mn=(int)basalt::core::exp_flag("sm86_monomoe_min_entries",4);
++            const int pf=basalt::core::exp_flag("sm86_monomoe_l2",0)==1;
++            native_iq_swapab_sm86<TG,64><<<dim3(64,grid.y),256,0,s>>>(
++                grp_ptr,grp_start,n_groups,ent_tok,nullptr,X,L,gate,up,nullptr,
++                std::max(1,std::min(8,mn)),pf);
++            return;
++        }
++    }
++#endif
+     if constexpr (TG == 18) {
+         if (allow_mma && (g_gu_mma == 1 || (g_gu_mma == 2 && t_gu_mma_hint)) && !g_old_kernels && gu_mma_usable(L)) {
+             const dim3 gm((unsigned) (2 * L.n_ff / kGmRows), grid.y);
+@@ -3286,6 +3303,20 @@
+             return;
+         }
+     }
++#if BASALT_CUDA_CC == 86
++    // A3B: two 2048-value gate/up rows per warp, two full 32-call
++    // passes instead of the 80/160-call Flash shapes. Opt-in and same-type only.
++    if constexpr (kGu2<TG>) {
++        static_assert(Fmt<TG>::qk==256 && Fmt<TG>::ipb==8);
++        if(allow_mma && g_gu2 && !g_old_kernels && L.n_ff==512 &&
++           L.up_type==TG && gu2_usable(L,64) &&
++           basalt::core::exp_flag("sm86_iq_gu2",0)==1) {
++            const dim3 g2((unsigned)((2*L.n_ff+GU2_ROWS-1)/GU2_ROWS),grid.y);
++            native_gu2_kernel<TG,TG,64><<<g2,256,0,s>>>(grp_ptr,grp_start,n_groups,ent_tok,X,L,gate,up);
++            return;
++        }
++    }
++#endif
+     if constexpr (kGu2Q2<TG>) {
+         if (allow_mma && g_gu2 && !g_old_kernels && (gu2_usable(L) || gu2_usable(L, 160))) {
+             const dim3 g2((unsigned) ((2 * L.n_ff + GU2_ROWS - 1) / GU2_ROWS), grid.y);
+@@ -3353,6 +3384,32 @@
+ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
+                  float* out, bool dep = false) {
++#if BASALT_CUDA_CC == 86
++    if constexpr(TD==16||TD==17||TD==18||TD==21||TD==22) {
++        if(!g_grouped_v1 && !g_old_kernels && L.n_embd==2048 && L.n_ff==512 &&
++           basalt::core::exp_flag("sm86_monomoe_down",0)==1) {
++            const int mn=(int)basalt::core::exp_flag("sm86_monomoe_min_entries",4);
++            const int pf=basalt::core::exp_flag("sm86_monomoe_l2",0)==1;
++            native_iq_swapab_sm86<TD,16><<<dim3(128,grid.y),256,0,s>>>(
++                grp_ptr,grp_start,n_groups,nullptr,ent_dst,hq,L,nullptr,nullptr,out,
++                std::max(1,std::min(8,mn)),pf);
++            return;
++        }
++    }
++    // A3B IQ down: 512 values == 16 calls. Four rows per warp;
++    // row_dot_sub8 reproduces the original xor-16/xor-8 additions
++    // locally before the final three shuffles. The other 16 terms are zero.
++    if constexpr (TD==16 || TD==17 || TD==18 || TD==21 || TD==22) {
++        static_assert(Fmt<TD>::qk==256 && Fmt<TD>::ipb==8 && kSplit<TD>);
++        if(!g_grouped_v1 && !g_old_kernels && L.n_embd==2048 && L.n_ff==512 &&
++           basalt::core::exp_flag("sm86_iq_down8",0)==1) {
++            const dim3 g8((unsigned)(L.n_embd/kDownSub8Rows),grid.y);
++            // SM86 uses ordinary ordered launches, no PDL or extra prefetch.
++            native_down_sub8_kernel<TD,false,16><<<g8,256,0,s>>>(grp_ptr,grp_start,n_groups,ent_dst,hq,L,out);
++            return;
++        }
++    }
++#endif
+     if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+     else if (g_old_kernels) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+     else if (!g_grouped_v1 && down_sub8<TD>(L)) {
+@@ -3603,11 +3660,18 @@
+ }
+ 
+ void native_expert_act_rows(const cpu::NativeFmt& f, const float* x, int64_t rows, void* y, void* stream) {
++#if BASALT_CUDA_CC == 86
++    if(f.gu_type==150){strata::kernels::q4s_fwht128(x,(float*)y,(int)rows,(int)f.n_embd,stream);return;}
++#endif
+     if (f.gu_act == cpu::kNativeActF32) exl3_copy_rows(x, (float*) y, rows * f.n_embd, stream);
+     else quantize_q8_1_rows(x, rows, f.n_embd, y, stream);
+ }
+ 
+ bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type) noexcept {
++#if BASALT_CUDA_CC == 86
++    if(gu_type==150||d_type==150||up_type==150)
++        return gu_type==150&&d_type==150&&(up_type==150||up_type<0)&&n_embd==2048&&n_ff==512;
++#endif
+     const int qg = gu_qk(gu_type), qd = d_qk(d_type);
+     bool mix = up_type < 0 || up_type == gu_type;
+     switch (gu_type * 100 + up_type) {
+@@ -3625,6 +3689,12 @@
+ 
+ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, float swiglu_limit,
+                                         int up_type) {
++#if BASALT_CUDA_CC == 86
++    if(gu_type==150) {
++        NativeExpertLayout L;L.gu_type=L.up_type=L.d_type=150;L.n_embd=n_embd;L.n_ff=n_ff;
++        L.swiglu_limit=swiglu_limit;return L;
++    }
++#endif
+     if (exl3_family(gu_type)) {   // exl3_expert_supported, not native_expert_supported, covers these types
+         NativeExpertLayout L = exl3_expert_layout(gu_type, d_type, n_embd, n_ff);
+         L.swiglu_limit = swiglu_limit;   // the grouped launcher refuses a limit
+@@ -3665,6 +3735,9 @@
+ }
+ 
+ size_t native_expert_scratch_bytes(const NativeExpertLayout& L, int64_t cap) {
++#if BASALT_CUDA_CC == 86
++    if(L.gu_type==150)return strata::kernels::q4s_expert_scratch_bytes(cap,L.n_ff);
++#endif
+     if (exl3_family(L.gu_type)) return exl3_expert_scratch_bytes(cap, L.n_embd, L.n_ff);
+     return native_expert_scratch_bytes(cap, L.n_ff);
+ }
+@@ -3755,6 +3828,68 @@
+ 
+ enum class Act { Plain, Clamp, Softcap, Gelu };
+ 
++// A3B GU_SWIGLU: one CTA owns a Q8_1 block, using local ordered row-dot arithmetic.
++#if BASALT_CUDA_CC == 86
++template<int TG, bool STAGE_X=false, bool STAGE_GRID=kStageIqGrid<TG>>
++__global__ void __launch_bounds__(256) native_gu_swiglu_a3b(const unsigned long long* __restrict__ grp_ptr,
++    const int32_t* __restrict__ grp_start,const int32_t* __restrict__ n_groups,
++    const int32_t* __restrict__ ent_tok,const block_q8_1* __restrict__ xq,NativeExpertLayout L,
++    block_q8_1* __restrict__ hq) {
++    const int ng=*n_groups;
++    if((int)blockIdx.y>=ng)return;
++    __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TG,STAGE_GRID>::value];
++    const uint32_t* sg=stage_iq_grid<TG,STAGE_GRID>(s_grid_buf,threadIdx.x,256);
++    __shared__ float vals[GRP_NC][32];
++    __shared__ alignas(16) uint32_t sx[STAGE_X ? GRP_NC*64*9 : 1];
++    const int warp=threadIdx.x>>5,lane=threadIdx.x&31;
++    const int nb=(int)(L.n_embd/Fmt<TG>::qk),xb=(int)(L.n_embd/32);
++    for(int g=blockIdx.y;g<ng;g+=gridDim.y) {
++        const int e0=grp_start[g],e1=grp_start[g+1];
++        const uint8_t* blob=(const uint8_t*)grp_ptr[g];
++        for(int e=e0;e<e1;e+=GRP_NC) {
++            const int n=min(GRP_NC,e1-e);
++            const block_q8_1* XX=xq;
++            if constexpr(STAGE_X) {
++                static_assert(sizeof(block_q8_1)==36);
++                for(int i=threadIdx.x;i<n*64*9;i+=blockDim.x) {
++                    const int j=i/(64*9), w=i%(64*9);
++                    sx[i]=reinterpret_cast<const uint32_t*>(xq+ent_tok[e+j]*64)[w];
++                }
++                __syncthreads();
++                XX=reinterpret_cast<const block_q8_1*>(sx);
++            }
++            for(int col=warp;col<32;col+=8) {
++                const int r=(int)blockIdx.x*32+col;
++                const uint8_t* wg=blob+(size_t)r*L.gu_row;
++                const uint8_t* wu=blob+L.up_off+(size_t)r*L.gu_row;
++                if(n==1) {
++                    const int off[1]={(STAGE_X?0:ent_tok[e])*xb};float a[1],b[1];
++                    row_dot_multi<TG,1,true,STAGE_GRID>(wg,XX,off,1,nb,lane,a,sg);
++                    row_dot_multi<TG,1,true,STAGE_GRID>(wu,XX,off,1,nb,lane,b,sg);
++                    if(lane==0)vals[0][col]=__fmul_rn(a[0]/(1.f+__expf(-a[0])),b[0]);
++                } else if(n==2) {
++                    const int off[2]={(STAGE_X?0:ent_tok[e])*xb,(STAGE_X?1:ent_tok[e+1])*xb};float a[2],b[2];
++                    row_dot_multi<TG,2,true,STAGE_GRID>(wg,XX,off,2,nb,lane,a,sg);
++                    row_dot_multi<TG,2,true,STAGE_GRID>(wu,XX,off,2,nb,lane,b,sg);
++                    if(lane<2)vals[lane][col]=__fmul_rn(a[lane]/(1.f+__expf(-a[lane])),b[lane]);
++                } else {
++                    int off[GRP_NC];float a[GRP_NC],b[GRP_NC];
++                    #pragma unroll
++                    for(int j=0;j<GRP_NC;++j)off[j]=(STAGE_X?min(j,n-1):ent_tok[e+min(j,n-1)])*xb;
++                    row_dot_multi<TG,GRP_NC,false,STAGE_GRID>(wg,XX,off,n,nb,lane,a,sg);
++                    row_dot_multi<TG,GRP_NC,false,STAGE_GRID>(wu,XX,off,n,nb,lane,b,sg);
++                    #pragma unroll
++                    for(int j=0;j<GRP_NC;++j)if(j<n && lane==j)vals[j][col]=__fmul_rn(a[j]/(1.f+__expf(-a[j])),b[j]);
++                }
++            }
++            __syncthreads();
++            if(warp<n)q8_1_store(vals[warp][lane],hq,(long long)(e+warp)*L.n_ff+(long long)blockIdx.x*32+lane);
++            __syncthreads();
++        }
++    }
++}
++#endif
++
+ // native_expert_grouped's body; ACT selects the activation at compile time, so the plain instantiation is the original
+ // launch sequence.
+ template<Act ACT>
+@@ -3782,6 +3917,24 @@
+     if (chain && grid_groups <= 0 && g_dec_gy > 0 && gy > g_dec_gy) gy = g_dec_gy;
+     const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
+     if (g_exp_phase != 2) {
++    bool fused_gu=false;
++#if BASALT_CUDA_CC == 86
++    if constexpr(ACT==Act::Plain) {
++        // Preserve the MonoMoE resident path. The PCIe group call has an explicit grid size.
++        if(!v1 && !g_old_kernels && L.n_embd==2048 && L.n_ff==512 && L.up_type==L.gu_type &&
++           basalt::core::exp_flag("sm86_gu_swiglu",0)==1 &&
++           (grid_groups>0 || basalt::core::exp_flag("sm86_monomoe_gu",0)==0)) {
++            const dim3 gf((unsigned)(L.n_ff/32),(unsigned)gy);
++            switch(L.gu_type) {
++#define SM86_GS(T) case T: if(basalt::core::exp_flag("sm86_exp_mode",0)==8) native_gu_swiglu_a3b<T,true><<<gf,256,0,s>>>(grp_ptr,grp_start,n_groups,ent_tok,X,L,hq); else native_gu_swiglu_a3b<T,false><<<gf,256,0,s>>>(grp_ptr,grp_start,n_groups,ent_tok,X,L,hq);fused_gu=true;break;
++                SM86_GS(16) SM86_GS(17) SM86_GS(18) SM86_GS(19) SM86_GS(21) SM86_GS(22) SM86_GS(29)
++#undef SM86_GS
++                default:break;
++            }
++        }
++    }
++#endif
++    if (!fused_gu) {
+     if (L.up_type != L.gu_type) {   // a mixed layer: the gu2 rows only
+         if (v1 || !g_gu2 || g_old_kernels || !gu2_usable(L)) {
+             basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d rows need the default kernels",
+@@ -3851,6 +4004,7 @@
+                                                                                 (int) L.n_ff, hq);
+     }
+     check("native_expert_grouped/swiglu");
++    } else check("native_expert_grouped/gu+swiglu A3B");
+     }
+     if (g_exp_phase == 1) return;
+     const int d_rows = (!g_old_kernels && L.n_ff == 640) ? (kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
+@@ -3878,6 +4032,13 @@
+                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
+                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
+                            int64_t grid_groups) {
++#if BASALT_CUDA_CC == 86
++    if(L.gu_type==150) {
++        strata::kernels::q4s_expert_grouped(grp_ptr,grp_start,n_groups,ent_dst,ent_tok,cap_groups,
++            cap_entries,(const float*)x_q8_1,scratch,out,(int)L.n_embd,(int)L.n_ff,stream,grid_groups);
++        return;
++    }
++#endif
+     if (exl3_family(L.gu_type)) {   // x_q8_1 holds the tokens' float rows (native_expert_act_rows)
+         if (L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f) {
+             basalt::log::error("basalt", "native_expert_grouped: EXL3 type %d has no GELU gate or softcap", L.gu_type);
+diff --git a/src/kernels/cuda/iq_swapab_sm86.cuh b/src/kernels/cuda/iq_swapab_sm86.cuh
+new file mode 100644
+--- /dev/null
++++ b/src/kernels/cuda/iq_swapab_sm86.cuh
+@@ -0,0 +1,157 @@
++// Native IQ weight-major SwapAB for A3B, inspired by Strata 78c384e0a.
++// Included inside iq_kernels.cu's private namespace after gu2.cuh.
++// All input weights stay in original GGUF layout, including staged blobs.
++#if BASALT_CUDA_CC == 86
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++template<int TY>
++__device__ __forceinline__ float mono_apply(const typename Split<TY>::W& w,
++                                            const int (&si)[4],const block_q8_1& x) {
++    const float d8=__low2float(x.ds);
++    if constexpr(TY==16) {
++        const int sumi=si[0]*w.ls/8;
++        return (w.dw*d8)*sumi;
++    } else if constexpr(TY==18) {
++        const int sumi=(w.ls*si[0]+si[0]/2)/2;
++        return (w.dw*d8)*sumi;
++    } else if constexpr(TY==21) {
++        return (w.dw*d8)*(si[0]*w.ls);
++    } else if constexpr(TY==17 || TY==22) {
++        const int sumi=(si[0]*w.ls0+si[1]*w.ls1+(si[0]+si[1])/2)/4;
++        return (w.dw*d8)*sumi;
++    } else if constexpr(TY==19) {
++        int sumy=0;
++#pragma unroll
++        for(int j=0;j<8;++j) sumy=ggml_cuda_dp4a(get_int_b4(x.qs,j),0x01010101,sumy);
++        const float d1q=w.dw*w.ls;
++        return d1q*d8*((float)si[0]+w.delta*(float)sumy);
++    } else {
++        static_assert(TY==29);
++        float sumf[2]={0.f,0.f};
++#pragma unroll
++        for(int j=0;j<4;++j) {
++            int sumy=ggml_cuda_dp4a(get_int_b4(x.qs,2*j),0x01010101,0);
++            sumy=ggml_cuda_dp4a(get_int_b4(x.qs,2*j+1),0x01010101,sumy);
++            sumf[j/2]+=w.delta[j]*sumy;
++        }
++        const float d=w.dw*d8;
++        return d*((si[0]+si[1]+sumf[0])*w.sc0+(si[2]+si[3]+sumf[1])*w.sc1);
++    }
++}
++#endif
++template<int TY,int KC>
++__global__ void __launch_bounds__(256) native_iq_swapab_sm86(
++    const unsigned long long* __restrict__ grp_ptr,const int32_t* __restrict__ grp_start,
++    const int32_t* __restrict__ n_groups,const int32_t* __restrict__ ent_tok,
++    const int32_t* __restrict__ ent_dst,const block_q8_1* __restrict__ x,
++    NativeExpertLayout L,float* gate,float* up,float* out,int min_entries,int prefetch) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    using S=Split<TY>;using F=Fmt<TY>;using W=typename S::W;
++    constexpr int R=16, NT=8, LANES=KC==64?4:2;
++    constexpr int PARTS=TY==29?4:(TY==17||TY==22)?2:1;
++    static_assert(KC==64||KC==16);
++    const int tid=threadIdx.x,warp=tid/32,lane=tid%32,g=lane/4,t=lane%4;
++    __shared__ W decoded[8][R];
++    __shared__ block_q8_1 sx[NT][KC];
++    __shared__ float part[NT][R][8];
++    const int ng=*n_groups;
++    const int row0=blockIdx.x*R;
++    const bool is_up=KC==64 && row0>=L.n_ff;
++    const int r0=is_up?row0-L.n_ff:row0;
++    const size_t rb=KC==64?L.gu_row:L.d_row;
++    const size_t off=(KC==64?(is_up?L.up_off:0):L.down_off)+(size_t)r0*rb;
++    float* dest=is_up?up:gate;
++    for(int gi=blockIdx.y;gi<ng;gi+=gridDim.y) {
++        const uint8_t* wb=(const uint8_t*)grp_ptr[gi]+off;
++        const int e0=grp_start[gi],e1=grp_start[gi+1];
++        // Optional same-group-stride lookahead; no cross-window stale pointer.
++        if(prefetch && gi+gridDim.y<ng && lane==0) {
++            const uint8_t* next=(const uint8_t*)grp_ptr[gi+gridDim.y]+off;
++            asm volatile("prefetch.global.L2 [%0];"::"l"(next+(size_t)warp*2*rb));
++        }
++        for(int e=e0;e<e1;e+=NT) {
++            const int ne=min(NT,e1-e);
++            if(ne<min_entries) {
++                // Short groups keep the exact dp4a route. Two rows per warp.
++                for(int r=warp;r<R;r+=8) {
++                    const uint8_t* row=wb+(size_t)r*rb;
++                    for(int j=0;j<ne;j+=4) {
++                        const int count=min(4,ne-j);
++                        int offsets[4]={};float sums[4];
++                        for(int c=0;c<count;++c)
++                            offsets[c]=(KC==64?ent_tok[e+j+c]:e+j+c)*KC;
++                        row_dot_multi<TY,4,false,false,KC>(row,x,offsets,count,KC/8,lane,sums);
++                        if(lane==0) for(int c=0;c<count;++c) {
++                            if constexpr(KC==64) dest[(size_t)(e+j+c)*L.n_ff+r0+r]=sums[c];
++                            else out[(size_t)ent_dst[e+j+c]*L.n_embd+r0+r]=sums[c];
++                        }
++                    }
++                }
++                __syncthreads();
++                continue;
++            }
++            // Load quantized activation once per CTA. No requantization.
++            for(int j=tid;j<ne*KC;j+=256) {
++                const int col=j/KC,k=j%KC;
++                const int pos=KC==64?ent_tok[e+col]:e+col;
++                // Copy the original 36 bytes, not the deleted union assignment.
++                memcpy(&sx[col][k], &x[pos*KC+k], sizeof(block_q8_1));
++            }
++            __syncthreads();
++            float acc[4][4]={};
++            for(int k=warp;k<KC;k+=8) {
++                const int kbx=k/8,iqs=F::step*(k%8);
++                // One decode per weight row and 32-value subblock.
++                if(lane<R) decoded[warp][lane]=S::load(wb+(size_t)lane*rb,kbx,iqs);
++                __syncwarp();
++                const W& w0=decoded[warp][g];
++                const W& w1=decoded[warp][g+8];
++                const uint32_t a[4]={(uint32_t)w0.g[t],(uint32_t)w1.g[t],
++                                     (uint32_t)w0.g[t+4],(uint32_t)w1.g[t+4]};
++                const uint32_t b0=g<ne?(uint32_t)get_int_b4(sx[g][k].qs,t):0;
++                const uint32_t b1=g<ne?(uint32_t)get_int_b4(sx[g][k].qs,t+4):0;
++                int dots[PARTS][4];
++#pragma unroll
++                for(int p=0;p<PARTS;++p) {
++                    if constexpr(PARTS==1) gm_mma(dots[p],a,b0,b1);
++                    else if constexpr(PARTS==2) gm_mma(dots[p],a,p==0?b0:0,p==1?b1:0);
++                    else gm_mma(dots[p],a,p==t/2?b0:0,p==2+t/2?b1:0);
++                }
++                const int slot=(k%32)/8;
++#pragma unroll
++                for(int q=0;q<4;++q) {
++                    const int col=2*t+(q&1);
++                    if(col<ne) {
++                        int si[4]={};
++#pragma unroll
++                        for(int p=0;p<PARTS;++p) si[p]=dots[p][q];
++                        acc[slot][q]+=mono_apply<TY>(q<2?w0:w1,si,sx[col][k]);
++                    }
++                }
++                __syncwarp();
++            }
++#pragma unroll
++            for(int q=0;q<4;++q) {
++                const int col=2*t+(q&1),row=g+8*(q>>1);
++                // Original warp xor-16, xor-8; down has 16 calls and
++                // the other 16 lanes are zero, as in row_dot_multi.
++                const float lo=acc[0][q]+acc[2][q];
++                const float hi=acc[1][q]+acc[3][q];
++                part[col][row][warp]=lo+hi;
++            }
++            __syncthreads();
++            if(tid<ne*R) {
++                const int col=tid/R,row=tid%R;
++                const float* p=part[col][row];
++                const float a0=p[0]+p[4],a1=p[1]+p[5],a2=p[2]+p[6],a3=p[3]+p[7];
++                const float sum=(a0+a2)+(a1+a3);
++                if constexpr(KC==64) dest[(size_t)(e+col)*L.n_ff+r0+row]=sum;
++                else out[(size_t)ent_dst[e+col]*L.n_embd+r0+row]=sum;
++            }
++            __syncthreads();
++        }
++    }
++#elif defined(__CUDA_ARCH__)
++    __trap();
++#endif
++}
++#endif
+diff --git a/src/models/qwen4exp/decode/expert_dispatch.cpp b/src/models/qwen4exp/decode/expert_dispatch.cpp
+--- a/src/models/qwen4exp/decode/expert_dispatch.cpp
++++ b/src/models/qwen4exp/decode/expert_dispatch.cpp
+@@ -1,5 +1,6 @@
+ // src/models/qwen4exp/decode/expert_dispatch.cpp - the pool's side of a layer: which routed experts go where.
+ #include "basalt/core/expert_source.hpp"
++#include "basalt/core/diag.hpp"
+ #include "basalt/core/expert_tier.hpp"
+ #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
+ #include "basalt/core/load_progress.hpp"
+@@ -138,6 +139,82 @@
+     const bool ext = d.plan != nullptr && d.plan->ext_kind != nullptr && n <= kMaxWindowEntries;
+     if (ext) {
+         for (int64_t i = 0; i < n; ++i) kind[i] = d.plan->ext_kind[i];
++        // The device owns the resident plan. Build only a bounded PCIe
++        // subplan for its CPU misses, using the existing host cost model.
++        const char* hybrid = std::getenv("BASALT_SM86_HYBRID_MOE");
++        if (basalt::core::exp_flag("sm86_device_stage", 0) == 1) {
++            // The ring already names the GPU-staged rows. Count distinct blobs
++            // without re-planning them or calling the host's hybrid path.
++            for (int64_t i = 0; i < n; ++i) if (kind[i] == 1) {
++                bool first = true;
++                for (int64_t j = 0; j < i; ++j)
++                    if (kind[j] == 1 && ids[j] == ids[i]) { first = false; break; }
++                if (first) { ++d.pcie_experts; ++d.fetch_groups[(size_t)d.layers]; }
++            }
++            hybrid = nullptr;
++        }
++        GpuPlanSink& P = *d.plan;
++        if (hybrid && hybrid[0] == '1' && hybrid[1] == '\0' &&
++            n <= P.cap && d.peer == nullptr && d.pcie_num > 0 &&
++            d.src->pcie_layer(d.layers) && !lay.has_per_expert(d.layers) &&
++            lay.blob_bytes(d.layers) % 16 == 0) {
++            int32_t expert[kMaxWindowEntries], rows[kMaxWindowEntries];
++            unsigned long long aliases[kMaxWindowEntries];
++            uint8_t eligible[kMaxWindowEntries], chosen[kMaxWindowEntries];
++            int nm = 0;
++            for (int64_t i = 0; i < n; ++i) {
++                const int32_t e = ids[i];
++                if (kind[i] != -1 || e < 0 || e >= d.n_expert) continue;
++                bool first = true;
++                for (int j = 0; j < nm; ++j) if (expert[j] == e) { first = false; break; }
++                if (!first) continue;
++                int cnt = 0;
++                bool cpu_only = true;
++                for (int64_t j = 0; j < n; ++j) if (ids[j] == e) {
++                    cpu_only = cpu_only && kind[j] == -1;
++                    ++cnt;
++                }
++                expert[nm] = e;
++                rows[nm] = cnt;
++                aliases[nm] = d.src->pinned(d.layers, e) ?
++                    (unsigned long long)d.src->device_alias(d.layers, e) : 0ull;
++                eligible[nm] = cpu_only && aliases[nm] != 0 &&
++                    (aliases[nm] & 15ull) == 0;
++                ++nm;
++            }
++            const int limit = (int)std::min<int64_t>(P.staging_cap, 16);
++            const double bus_us = (double)lay.blob_bytes(d.layers) /
++                ((d.bus_gbps > 0 ? d.bus_gbps : 25.0) * 1e3);
++            ExpertTier::bus_by_rows(rows, eligible, nm, d.cpu_us_expert, bus_us,
++                                    d.pcie_num >= 256, kGroupMaxEntries, limit, chosen);
++            int entries = 0, groups = 0;
++            for (int q = 0; q < nm; ++q) {
++                if (!chosen[q] || !eligible[q]) continue;
++                const int needed = (rows[q] + kGroupMaxEntries - 1) / kGroupMaxEntries;
++                if (groups + needed > limit || entries + rows[q] > P.cap) continue;
++                int in_group = 0;
++                for (int64_t i = 0; i < n; ++i) if (ids[i] == expert[q]) {
++                    if (in_group == 0) {
++                        P.ptr2[groups] = aliases[q];
++                        P.start2[groups++] = entries;
++                    }
++                    P.dst[entries] = (int32_t)i;
++                    P.tok[entries++] = (int32_t)(i / k);
++                    kind[i] = 1;
++                    in_group = (in_group + 1) % kGroupMaxEntries;
++                }
++                ++d.pcie_experts;
++            }
++            P.start[0] = 0;
++            P.start2[groups] = entries;
++            P.counts[0] = 0;
++            P.counts[1] = entries;
++            P.counts[2] = groups;
++            d.fetch_groups[(size_t)d.layers] = groups;
++            std::atomic_thread_fence(std::memory_order_seq_cst);
++            if (P.publish) P.publish(P.ctx);
++            if (P.staged) P.staged(P.ctx);
++        }
+     } else if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
+         int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
+         int nd = 0, nmiss = 0;
+@@ -176,6 +253,10 @@
+                 mq[nm] = q;
+                 mrows[nm] = cnt;
+                 mcopy[nm] = d.src->pinned(d.layers, e) && d.src->blob(d.layers, e) != nullptr;
++                if (basalt::core::exp_flag("sm86_gpu_experts", 0) != 0) {
++                    const auto alias = (uintptr_t)d.src->device_alias(d.layers, e);
++                    mcopy[nm] = mcopy[nm] && alias != 0 && (alias & 15) == 0;
++                }
+                 ++nm;
+             }
+             const double bus_us = (double) expert_layout().blob_bytes(d.layers) / ((d.bus_gbps > 0 ? d.bus_gbps : 25.0) * 1e3);
+diff --git a/src/models/qwen4exp/decode/verify/expert_execution.cpp b/src/models/qwen4exp/decode/verify/expert_execution.cpp
+--- a/src/models/qwen4exp/decode/verify/expert_execution.cpp
++++ b/src/models/qwen4exp/decode/verify/expert_execution.cpp
+@@ -8,6 +8,7 @@
+ #include "basalt/models/qwen4exp/geometry.hpp"
+ #include "basalt/kernels/pdl.hpp"
+ #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
++#include <algorithm>
+ #include <atomic>
+ #include <string>
+ 
+@@ -17,6 +18,37 @@
+ // The device-planned tail's window start: residency tables, the flag words, and the peer card's persistent window.
+ bool Verifier::dm_begin(std::string& err, DecodeGaps* gm) {
+     if (!dm_sync(err)) return false;
++    if (dm_->stage_src != nullptr) {
++        // Read actual aliases again, not a cached startup placement. Do not
++        // launch a strict GPU window if any miss lost its mapped RAM copy.
++        const size_t count = (size_t) g_->n_layers * g_->n_expert;
++        bool changed = !dm_->stage_uploaded;
++        std::vector<unsigned long long> next(count);
++        for (size_t i = 0; i < count; ++i) {
++            const auto alias = (unsigned long long) warm_src_->device_alias(i / g_->n_expert, i % g_->n_expert);
++            if (hits_.h_res[i] < 0 && (alias == 0 || (alias & 15ull))) {
++                err = "SM86 device staging: live nonresident expert lost its mapped copy";
++                return false;
++            }
++            next[i] = alias;
++            changed = changed || alias != dm_->stage_host[i];
++        }
++        if (changed) {
++            // Previous window and any upload must have finished before the
++            // pinned table is rewritten. Graphs keep the device table address.
++            if (cudaStreamSynchronize(cs_) != cudaSuccess) {
++                err = "SM86 device staging: prior window did not finish";
++                return false;
++            }
++            std::copy(next.begin(), next.end(), dm_->stage_host);
++            if (cudaMemcpyAsync(dm_->stage_src, dm_->stage_host, count * 8,
++                                cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
++                err = "SM86 device staging: alias upload failed";
++                return false;
++            }
++            dm_->stage_uploaded = true;
++        }
++    }
+     decode_events().stamp(4);
+     if (gm) gm->mark(13);
+     *(volatile uint32_t*) (dm_->h_w + 0) = 0;
+diff --git a/src/models/qwen4exp/decode/verify/expert_plan.cpp b/src/models/qwen4exp/decode/verify/expert_plan.cpp
+--- a/src/models/qwen4exp/decode/verify/expert_plan.cpp
++++ b/src/models/qwen4exp/decode/verify/expert_plan.cpp
+@@ -236,6 +236,43 @@
+     return true;
+ }
+ 
++bool Verifier::dm_fetch_available() const {
++    return dm_ && dm_->fetch_dst && dm_->fetch_done && dm_->stage_cs;
++}
++
++bool Verifier::dm_fetch_arm(const std::vector<unsigned long long>& targets,std::string& err) {
++    if(!dm_fetch_available() || targets.size()!=dm_->shadow0.size()){
++        err="ADAPT_FETCH: unavailable or wrong target count";return false;
++    }
++    const OnDevice on(device_);
++    // Arm only at the ownership boundary, after victims have been saved and demoted.
++    if(cudaStreamSynchronize(cs_)!=cudaSuccess ||
++       cudaStreamSynchronize(dm_->stage_cs)!=cudaSuccess ||
++       cudaMemcpyAsync(dm_->fetch_dst,targets.data(),targets.size()*8,cudaMemcpyHostToDevice,cs_)!=cudaSuccess ||
++       cudaMemsetAsync(dm_->fetch_done,0,targets.size()*4,cs_)!=cudaSuccess ||
++       cudaStreamSynchronize(cs_)!=cudaSuccess) {
++        err="ADAPT_FETCH: arm failed";return false;
++    }
++    return true;
++}
++
++bool Verifier::dm_fetch_finish(std::vector<uint32_t>& done,std::string& err) {
++    if(!dm_fetch_available()){err="ADAPT_FETCH: missing completion table";return false;}
++    const OnDevice on(device_);
++    done.resize(dm_->shadow0.size());
++    // The copy kernel's completion marker is a separate kernel on stage_cs.
++    // Wait for every graph reader before clearing reservations or publishing ownership.
++    if(cudaStreamSynchronize(cs_)!=cudaSuccess ||
++       cudaStreamSynchronize(dm_->stage_cs)!=cudaSuccess ||
++       cudaMemcpyAsync(done.data(),dm_->fetch_done,done.size()*4,cudaMemcpyDeviceToHost,cs_)!=cudaSuccess ||
++       cudaMemsetAsync(dm_->fetch_dst,0,done.size()*8,cs_)!=cudaSuccess ||
++       cudaMemsetAsync(dm_->fetch_done,0,done.size()*4,cs_)!=cudaSuccess ||
++       cudaStreamSynchronize(cs_)!=cudaSuccess) {
++        err="ADAPT_FETCH: finish failed";return false;
++    }
++    return true;
++}
++
+ bool Verifier::dm_fence(cudaStream_t s) {
+     if (!tail_on()) return true;
+     const OnDevice on_device(device_);
+diff --git a/src/models/qwen4exp/decode/verify/expert_plan.hpp b/src/models/qwen4exp/decode/verify/expert_plan.hpp
+--- a/src/models/qwen4exp/decode/verify/expert_plan.hpp
++++ b/src/models/qwen4exp/decode/verify/expert_plan.hpp
+@@ -22,6 +22,16 @@
+     basalt::kernels::DmPlan* plan = nullptr;
+     unsigned int* ctr = nullptr;
+     unsigned long long* slot_off = nullptr;  ///< CUDA0's per-slot offsets (null: slot * blob)
++    // Ampere solo device staging: reuse the existing max-blob arena.
++    unsigned long long* stage_src = nullptr;
++    // ADAPT_FETCH: reserved, already evicted slots; never publish them before completion.
++    unsigned long long* fetch_dst = nullptr;
++    uint32_t* fetch_done = nullptr;
++    unsigned long long* stage_host = nullptr;
++    cudaStream_t stage_cs = nullptr;
++    cudaEvent_t stage_fork = nullptr, stage_join = nullptr, more_join = nullptr;
++    bool stage_uploaded = false;
++    int32_t* mono_last32 = nullptr; // per layer, previous resident expert IDs
+     int vram = -1;   // the VRAM share's kernels (dec_moe_vram's kind; -1 grouped)
+     void* vscr = nullptr;                    ///< its gate/up rows
+     void* xq_pub = nullptr;   // the side stream's q8_1 rows for the ring
+diff --git a/src/models/qwen4exp/kernels/dec_moe_kernels.cuh b/src/models/qwen4exp/kernels/dec_moe_kernels.cuh
+--- a/src/models/qwen4exp/kernels/dec_moe_kernels.cuh
++++ b/src/models/qwen4exp/kernels/dec_moe_kernels.cuh
+@@ -24,7 +24,13 @@
+         // one entry per token (kDmMaxEnt, the persistent kernels' shared rows)
+         bool ok = e >= 0 && e < a.n_expert;
+         for (int j = tid - tid % a.k; ok && j < tid; ++j) ok = s_ids[j] != e;
+-        s_kind[tid] = ok ? dm_tier(a, e) : -1;
++        int32_t kd = ok ? dm_tier(a, e) : -1;
++        // The bounded strict SM86 route stages every mapped miss. Never promote
++        // invalid IDs, duplicates, unmapped sources, or oversized windows.
++        if (ok && kd == -1 && a.stage_src != nullptr && n <= 64 &&
++            a.stage_src[e] != 0 && (a.stage_src[e] & 15ull) == 0)
++            kd = 1;
++        s_kind[tid] = kd;
+     }
+     __syncthreads();
+     if (a.peer_cap > 0) {   // the peer's groups past peer_cap (distinct ids in routing order) go to the CPU pool
+@@ -75,7 +81,26 @@
+         dm_xring_headers(a, s_ids, s_kind, n, tid, s_nx, ne, s_ncpu);
+     } else if (blockIdx.x == 0) {
+         DmPlan* p = a.plan;
+-        dm_group(s_ids, s_kind, n, 0, tid, s_first, s_cnt, s_gstart, s_gidx, s_pos, p->start, &s_ng, &s_ne);
++        // The previous window remembers IDs only. Resolve the current slot
++        // after any adaptive promotions, and never prefetch RAM aliases.
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++        if(a.stage_src && a.mono_last32) {
++          if(tid<32) {
++            const int id=a.mono_last32[tid];
++            if(id>=0 && id<a.n_expert) {
++                const int slot=a.res0[id];
++                if(slot>=0) {
++                    const uint8_t* addr=a.cache_base+(a.slot_off?(size_t)a.slot_off[slot]:(size_t)slot*a.blob);
++                    asm volatile("prefetch.global.L2 [%0];"::"l"(addr));
++                }
++            }
++            a.mono_last32[tid]=-1;
++          }
++          __syncthreads();
++        }
++#endif
++        dm_group(s_ids, s_kind, n, 0, tid, s_first, s_cnt, s_gstart, s_gidx, s_pos, p->start, &s_ng, &s_ne,
++                 a.stage_src && a.mono_small_first);
+         if (tid < n) {
+             const int32_t kd = s_kind[tid];
+             p->kind[tid] = kd;
+@@ -84,6 +109,8 @@
+                 p->tok[s_pos[tid]] = tid / a.k;
+                 if (s_first[tid]) {
+                     const int32_t slot = a.res0[s_ids[tid]];
++                    if(a.stage_src && a.mono_last32 && s_gidx[tid]<32)
++                        a.mono_last32[s_gidx[tid]]=s_ids[tid];
+                     p->ptr[s_gidx[tid]] = (unsigned long long) (a.cache_base + (a.slot_off ? (size_t) a.slot_off[slot]
+                                                                                               : (size_t) slot * (size_t) a.blob));
+                 }
+@@ -110,6 +137,17 @@
+         if (pub) {
+             __syncthreads();   // s_ne is final
+             dm_xring_headers(a, s_ids, s_kind, n, tid, s_nx, s_ne, s_ncpu);
++        }
++        if (a.stage_src != nullptr) {
++            __syncthreads();
++            dm_group(s_ids, s_kind, n, 1, tid, s_first, s_cnt, s_gstart, s_gidx, s_pos,
++                     p->stage_start, &s_ng, &s_ne, a.mono_small_first);
++            if (tid < n && s_kind[tid] == 1) {
++                p->stage_dst[s_pos[tid]] = tid;
++                p->stage_tok[s_pos[tid]] = tid / a.k;
++                if (s_first[tid]) p->stage_ptr[s_gidx[tid]] = a.stage_src[s_ids[tid]];
++            }
++            if (tid == 0) p->stage_count = s_ng;
+         }
+     } else {
+         const long long i = (long long) (blockIdx.x - 1) * kDmThreads + tid;
+diff --git a/src/models/qwen4exp/kernels/shared_expert.cu b/src/models/qwen4exp/kernels/shared_expert.cu
+--- a/src/models/qwen4exp/kernels/shared_expert.cu
++++ b/src/models/qwen4exp/kernels/shared_expert.cu
+@@ -42,6 +42,7 @@
+ #include "basalt/log.hpp"
+ 
+ namespace basalt::kernels {
++void sm86_shared_q80_pair(const void*,const void*,const void*,float*,float*,int,void*);
+ namespace {
+ 
+ constexpr int THREADS = 128;
+@@ -159,6 +160,30 @@
+     }
+     const cudaError_t e = cudaGetLastError();
+     if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
++}
++
++
++void sm86_shared_expert_integrated(int n_tok,const float* x,const NativeSharedWeights& nw,
++                                  const void* shared_xq,const uint16_t* gate_inp_bf16,float* gate,float* up,
++                                  float* g,float* out,void* stream,void* g_ready) {
++    if(n_tok<1||n_tok>8||!x||!shared_xq||!nw.q8_1||shared_xq==nw.q8_1||
++       !nw.gate_data||!nw.up_data||!nw.down_data||!gate||!up||!g||!out||!stream||
++       nw.gate_type!=8||nw.up_type!=8||nw.down_type!=8)
++        throw std::invalid_argument("SM86 integrated shared expert geometry");
++    constexpr int N=2048,I=512;
++    sm86_shared_q80_pair(nw.gate_data,nw.up_data,shared_xq,gate,up,n_tok,stream);
++    swiglu_down(nw,gate,up,out,I,N,n_tok,stream);
++    auto cs=(cudaStream_t)stream;
++    if(gate_inp_bf16==nullptr && g_ready)
++        if(cudaStreamWaitEvent(cs,(cudaEvent_t)g_ready,0)!=cudaSuccess)
++            throw std::runtime_error("SM86 shared gate wait failed");
++    if(gate_inp_bf16) {
++        if(n_tok>1) bf16_gemv_fp32_mmvf_multi(x,N,gate_inp_bf16,g,1,N,1,n_tok,stream);
++        else bf16_gemv_fp32_mmvf(x,gate_inp_bf16,g,N,1,stream);
++    }
++    sigmoid_scale_rows_kernel<<<dim3(N/THREADS,n_tok),THREADS,0,cs>>>(out,g,N);
++    const auto ec=cudaGetLastError();
++    if(ec!=cudaSuccess) throw std::runtime_error(std::string("SM86 shared expert: ")+cudaGetErrorString(ec));
+ }
+ 
+ void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* gate, float* up, float* out,
+diff --git a/tests/models/qwen4exp/kernels/shared_expert_parity.cpp b/tests/models/qwen4exp/kernels/shared_expert_parity.cpp
+--- a/tests/models/qwen4exp/kernels/shared_expert_parity.cpp
++++ b/tests/models/qwen4exp/kernels/shared_expert_parity.cpp
+@@ -16,6 +16,8 @@
+ #include "basalt/kernels/bf16_bits.hpp"
+ #include "basalt/kernels/f16_bits.hpp"
+ #include "basalt/kernels/quantize_act.hpp"
++#include "basalt/kernels/native_mmvq.hpp"
++#include <string>
+ #include "basalt/models/qwen4exp/kernels/s_gemv.hpp"
+ #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
+ 
+@@ -28,6 +30,8 @@
+ #include <cstring>
+ #include <random>
+ #include <vector>
++
++namespace basalt::kernels { void sm86_shared_expert_integrated(int,const float*,const NativeSharedWeights&,const void*,const uint16_t*,float*,float*,float*,float*,void*,void*); }
+ 
+ namespace {
+ 
+@@ -77,9 +81,99 @@
+     return (float) (code - 1) * scales[(size_t) (row * (n_in / 64) + i / 64)];
+ }
+ 
++
++int sm86_shared_check() {
++    using namespace basalt::kernels;
++    constexpr int N=2048,I=512,T=8;
++    cudaStream_t cs=nullptr;
++    check(cudaStreamCreateWithFlags(&cs,cudaStreamNonBlocking),"shared stream");
++    std::mt19937 rng(792);
++    std::normal_distribution<float> nd(0.f,1.f);
++    std::vector<void*> owned;
++    auto alloc=[&](size_t n)->void* {
++        void* p=nullptr;check(cudaMalloc(&p,n),"shared alloc");owned.push_back(p);return p;
++    };
++    auto upload=[&](void* p,const void* h,size_t n) {
++        check(cudaMemcpyAsync(p,h,n,cudaMemcpyHostToDevice,cs),"upload");
++        check(cudaStreamSynchronize(cs),"upload ready");
++    };
++    auto weights=[&](int in,int out)->void* {
++        std::vector<uint8_t> v((size_t)in/32*out*34);
++        for(size_t b=0;b<v.size();b+=34) {
++            uint16_t scale=f16_from_f32(.001f*(1+(rng()%8)));
++            std::memcpy(&v[b],&scale,2);
++            for(int j=0;j<32;++j)v[b+2+j]=(uint8_t)(int8_t)((int)(rng()%255)-127);
++        }
++        void* p=alloc(v.size());upload(p,v.data(),v.size());return p;
++    };
++    NativeSharedWeights w;
++    w.gate_type=w.up_type=w.down_type=8;
++    w.gate_data=weights(N,I);w.up_data=weights(N,I);w.down_data=weights(I,N);
++    std::vector<float> hx((size_t)T*N);
++    std::vector<uint16_t> hgate(N);
++    for(auto& x:hx)x=nd(rng);
++    for(auto& x:hgate)x=bf16_from_f32(.02f*nd(rng));
++    auto* x=(float*)alloc(hx.size()*4);upload(x,hx.data(),hx.size()*4);
++    auto* wg=(uint16_t*)alloc(N*2);upload(wg,hgate.data(),N*2);
++    const size_t qb=native_q8_1_bytes(N,T);
++    void* immutable=alloc(qb);void* scratch0=alloc(qb);void* scratch1=alloc(qb);
++    float* b[2][4];
++    for(int j=0;j<2;++j) {
++        b[j][0]=(float*)alloc(T*I*4);b[j][1]=(float*)alloc(T*I*4);
++        b[j][2]=(float*)alloc(T*4);b[j][3]=(float*)alloc(T*N*4);
++    }
++    int cases=0;
++    for(int n=1;n<=T;++n) {
++        const size_t qn=native_q8_1_bytes(N,n);
++        native_quantize_q8_1(x,immutable,N,n,cs);
++        w.q8_1=scratch0;
++        shared_expert_multi(n,x,w,wg,b[0][0],b[0][1],b[0][2],b[0][3],N,I,cs);
++        check(cudaStreamSynchronize(cs),"reference done");
++        std::vector<uint8_t> qref(qn),qgot(qn);
++        check(cudaMemcpy(qref.data(),immutable,qn,cudaMemcpyDeviceToHost),"download input");
++        w.q8_1=scratch1;
++        auto launch=[&] {
++            sm86_shared_expert_integrated(n,x,w,immutable,wg,b[1][0],b[1][1],b[1][2],b[1][3],cs,nullptr);
++        };
++        auto equal=[&] {
++            check(cudaStreamSynchronize(cs),"shared done");
++            const int sizes[]={n*I,n*I,n,n*N};
++            for(int j=0;j<4;++j) {
++                std::vector<float>a(sizes[j]),z(sizes[j]);
++                check(cudaMemcpy(a.data(),b[0][j],a.size()*4,cudaMemcpyDeviceToHost),"read reference");
++                check(cudaMemcpy(z.data(),b[1][j],z.size()*4,cudaMemcpyDeviceToHost),"read candidate");
++                for(size_t i=0;i<a.size();++i) if(!std::isfinite(z[i])||std::memcmp(&a[i],&z[i],4)) {
++                    std::printf("SHARED DIFF T=%d matrix=%d index=%zu\n",n,j,i);return false;
++                }
++            }
++            check(cudaMemcpy(qgot.data(),immutable,qn,cudaMemcpyDeviceToHost),"verify immutable q8");
++            return qref==qgot;
++        };
++        auto reset=[&] {
++            const int sizes[]={n*I,n*I,n,n*N};
++            for(int j=0;j<4;++j)check(cudaMemsetAsync(b[1][j],0xff,sizes[j]*4,cs),"poison");
++        };
++        reset();launch();if(!equal())return 1;
++        cudaGraph_t graph=nullptr;cudaGraphExec_t ge=nullptr;
++        check(cudaStreamBeginCapture(cs,cudaStreamCaptureModeThreadLocal),"capture");
++        launch();
++        check(cudaStreamEndCapture(cs,&graph),"end capture");
++        check(cudaGraphInstantiateWithFlags(&ge,graph,0),"instantiate");
++        for(int r=0;r<2;++r) {
++            reset();check(cudaGraphLaunch(ge,cs),"replay");if(!equal())return 1;
++        }
++        check(cudaGraphExecDestroy(ge),"destroy exec");check(cudaGraphDestroy(graph),"destroy graph");
++        ++cases;std::printf("SHARED BITWISE T=%d, gate/up/scalar/output and immutable q8\n",n);
++    }
++    for(void* p:owned)cudaFree(p);
++    cudaStreamDestroy(cs);
++    std::printf("SHARED CASES %d/8\n",cases);return cases==8?0:1;
++}
++
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
++    if(argc==2 && std::string(argv[1])=="--sm86-integrated") {setvbuf(stdout,nullptr,_IONBF,0);return sm86_shared_check();}
+     bool selftest = false;
+     for (int i = 1; i < argc; ++i) {
+         if (std::string(argv[i]) == "--selftest") selftest = true;

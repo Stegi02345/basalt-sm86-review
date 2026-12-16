@@ -1,0 +1,619 @@
+diff --git a/include/basalt/core/conversation_buffer.hpp b/include/basalt/core/conversation_buffer.hpp
+--- a/include/basalt/core/conversation_buffer.hpp
++++ b/include/basalt/core/conversation_buffer.hpp
+@@ -106,6 +106,16 @@
+         template <class U> struct rebind { using other = NoInit<U>; };
+         NoInit() = default;
+         template <class U> NoInit(const NoInit<U>&) noexcept {}
++        // Each segment owns its pages: unlocking one never unlocks a neighbour's allocation.
++        static size_t alignment() noexcept {
++            const size_t page = (size_t)basalt::platform::system_page_size();
++            return std::max<size_t>(alignof(T), page ? page : 4096);
++        }
++        T* allocate(size_t n) {
++            if (n > SIZE_MAX / sizeof(T)) throw std::bad_array_new_length();
++            return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t(alignment())));
++        }
++        void deallocate(T* p, size_t) noexcept { ::operator delete(p, std::align_val_t(alignment())); }
+         template <class U> void construct(U* p) { ::new (static_cast<void*>(p)) U; }
+         template <class U, class... A> void construct(U* p, A&&... a) { ::new (static_cast<void*>(p)) U(std::forward<A>(a)...); }
+     };
+diff --git a/include/basalt/core/model_file.hpp b/include/basalt/core/model_file.hpp
+--- a/include/basalt/core/model_file.hpp
++++ b/include/basalt/core/model_file.hpp
+@@ -78,6 +78,7 @@
+ 
+ /// Parses `text`.  False with `err` (and the position) on a syntax error.
+ bool parse_json(const char* text, size_t n, Json& out, std::string& err);
++bool parse_json_with_array_limit(const char* text,size_t n,Json& out,std::string& err,size_t limit);
+ 
+ class ModelFile {
+ public:
+@@ -115,7 +116,7 @@
+ /// Where each loader reads from: the sections of the .basalt.
+ struct ModelSources {
+     FileRange dense, dense_index, experts, experts_layout, hc8;
+-    FileRange mtp_dense, mtp_dense_index, mtp_experts, mtp_draft_vocab;
++    FileRange mtp_dense, mtp_dense_index, mtp_experts, mtp_draft_vocab, mtp_experts_layout;
+     FileRange dflash2;   ///< a block drafter's safetensors, stored whole (meta.dflash2 maps it)
+     FileRange dmtp;      ///< the DMTP block drafter's safetensors, stored whole (meta.dmtp maps it)
+     /// The vision projector GGUF (`vision/mmproj`), opened in place by the image encoders.
+diff --git a/include/basalt/core/progress_wait.hpp b/include/basalt/core/progress_wait.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/basalt/core/progress_wait.hpp
+@@ -0,0 +1,18 @@
++#pragma once
++#include "basalt/core/progress.hpp"
++#include <future>
++
++namespace basalt::core {
++
++/// Only foreground completion progress extends the watchdog while a read future is pending.
++inline void progress_wait(std::future<bool>& work, const std::atomic<uint64_t>& completed) {
++    uint64_t seen = completed.load(std::memory_order_relaxed);
++    while (work.wait_for(std::chrono::milliseconds(250)) != std::future_status::ready) {
++        const uint64_t current = completed.load(std::memory_order_relaxed);
++        if (current != seen) progress_beat();
++        seen = current;
++    }
++    progress_beat();
++}
++
++}  // namespace basalt::core
+diff --git a/src/core/loader.cpp b/src/core/loader.cpp
+--- a/src/core/loader.cpp
++++ b/src/core/loader.cpp
+@@ -1,5 +1,6 @@
+ // src/core/loader.cpp - see loader.hpp.
+ #include "basalt/core/loader.hpp"
++#include "basalt/core/virtual_reads.hpp"
+ 
+ #include "basalt/core/load_progress.hpp"
+ #include "basalt/kernels/f16_bits.hpp"
+@@ -270,6 +271,7 @@
+     int direct = -1;     // reads around the file cache
+     int buffered = -1;   // ordinary reads: the fallback
+     bool owns_buffered = true;
++    std::shared_ptr<const VirtualReads> virtual_source;
+ };
+ 
+ // A staging buffer: read target and, for a conversion, its output; guarded by the copy that last read from it.
+@@ -417,6 +419,7 @@
+                 f.buffered = file.fd;
+                 f.owns_buffered = false;
+             } else {
++                f.virtual_source=virtual_reads(file.path);
+                 f.direct = platform::open_unbuffered(file.path);
+                 f.buffered = platform::open_fd_utf8(file.path);
+             }
+@@ -455,6 +458,10 @@
+ 
+ // `n` bytes of the file at `pos` in `buf` (aligned), the unbuffered way when the file allows it; where they start in `buf`
+ const uint8_t* read_staged(const FileHandle& f, uint8_t* buf, uint64_t pos, uint64_t n, std::atomic<uint64_t>& buffered) {
++    if(f.virtual_source && f.virtual_source->intersects(pos,n)) {
++        if(!f.virtual_source->read(pos,buf,(size_t)n))return nullptr;
++        buffered.fetch_add(n);return buf;
++    }
+     if (f.direct >= 0) {
+         const uint64_t a0 = pos - pos % kAlign, a1 = round_up(pos + n), need = pos + n - a0;
+         uint64_t got = 0;
+@@ -475,6 +482,10 @@
+ 
+ // `n` bytes at `pos` straight into `dst`: all three aligned
+ bool read_direct(const FileHandle& f, uint8_t* dst, uint64_t pos, uint64_t n, std::atomic<uint64_t>& buffered) {
++    if(f.virtual_source && f.virtual_source->intersects(pos,n)) {
++        if(!f.virtual_source->read(pos,dst,(size_t)n))return false;
++        buffered.fetch_add(n);return true;
++    }
+     uint64_t done = 0;
+     if (f.direct >= 0) {
+         while (done < n) {
+diff --git a/src/core/model_file.cpp b/src/core/model_file.cpp
+--- a/src/core/model_file.cpp
++++ b/src/core/model_file.cpp
+@@ -1,6 +1,7 @@
+ // src/core/model_file.cpp - the .basalt reader, the byte ranges the loaders share, a small JSON parser and the
+ // hc8 table.  Host only.  See the header.
+ #include "basalt/core/model_file.hpp"
++#include "basalt/core/virtual_reads.hpp"
+ 
+ #include "basalt/artifact/gguf_reader.hpp"
+ #include "basalt/platform/file.hpp"
+@@ -20,12 +21,18 @@
+ // ================================ byte ranges ================================
+ 
+ bool FileRange::exists() const {
++    if(bytes)if(auto v=virtual_reads(path);v && v->intersects(offset,bytes))
++        for(auto span:v->spans)
++            if(offset>=span.begin&&offset-span.begin<=span.bytes&&bytes<=span.bytes-(offset-span.begin))return true;
+     uint64_t sz = 0;
+     if (path.empty() || !platform::file_size(path, sz)) return false;
+     return offset <= sz && (bytes == 0 || bytes <= sz - offset);
+ }
+ 
+ uint64_t FileRange::size() const {
++    if(bytes)if(auto v=virtual_reads(path);v && v->intersects(offset,bytes))
++        for(auto span:v->spans)
++            if(offset>=span.begin&&offset-span.begin<=span.bytes&&bytes<=span.bytes-(offset-span.begin))return bytes;
+     uint64_t sz = 0;
+     if (path.empty() || !platform::file_size(path, sz) || offset > sz) return 0;
+     return bytes != 0 ? bytes : sz - offset;
+@@ -69,6 +76,12 @@
+     constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+     if (r.bytes != 0 && (off > r.bytes || n > r.bytes - off)) { err = "read past the end of a section of " + r.path; return false; }
+     if (off > kMaxU64 - r.offset || n > kMaxU64 - (r.offset + off)) { err = "read offset overflows in " + r.path; return false; }
++    if(auto v=virtual_reads(r.path);v && v->intersects(r.offset+off,n)) {
++        if(n>SIZE_MAX || !v->read(r.offset+off,dst,(size_t)n)) {
++            err="native dense read failed at "+std::to_string(r.offset+off);return false;
++        }
++        return true;
++    }
+     constexpr uint64_t kDirectMin = 256ull << 10;
+     if (n >= kDirectMin && pread_direct(r.path, dst, n, r.offset + off)) return true;
+     const int fd = platform::open_fd_utf8(r.path);
+@@ -80,6 +93,11 @@
+ }
+ 
+ bool read_range(const FileRange& r, std::vector<uint8_t>& out, std::string& err) {
++    if(r.bytes)if(auto v=virtual_reads(r.path);v&&v->intersects(r.offset,r.bytes)){
++        if(!r.exists()||r.bytes>SIZE_MAX){err="invalid virtual range";return false;}
++        out.resize((size_t)r.bytes);
++        return read_range_at(r,0,out.data(),r.bytes,err);
++    }
+     uint64_t sz = 0;
+     if (r.path.empty() || !platform::file_size(r.path, sz)) { err = "cannot open " + r.path; return false; }
+     if (r.offset > sz || (r.bytes != 0 && r.bytes > sz - r.offset)) {
+@@ -116,6 +134,7 @@
+     const char* end;
+     const char* begin;
+     std::string err;
++    size_t array_keep=Json::kJsonArrayKeep;
+ 
+     bool fail(const char* what) {
+         if (err.empty()) err = std::string(what) + " at byte " + std::to_string((size_t) (p - begin));
+@@ -258,7 +277,7 @@
+             for (;;) {
+                 Json child;
+                 if (!value(child, depth + 1)) return false;
+-                if (v.items.size() < Json::kJsonArrayKeep) v.items.push_back(std::move(child));
++                if (v.items.size() < array_keep) v.items.push_back(std::move(child));
+                 ++v.count;
+                 ws();
+                 if (p < end && *p == ',') { ++p; continue; }
+@@ -277,13 +296,17 @@
+ 
+ }  // namespace
+ 
+-bool parse_json(const char* text, size_t n, Json& out, std::string& err) {
+-    JsonParser ps{text, text + n, text, {}};
++bool parse_json_with_array_limit(const char* text,size_t n,Json& out,std::string& err,size_t limit) {
++    JsonParser ps{text,text+n,text,{},limit};
+     out = Json{};
+     if (!ps.value(out, 0)) { err = "json: " + ps.err; return false; }
+     ps.ws();
+     if (ps.p != ps.end) { err = "json: trailing data at byte " + std::to_string((size_t) (ps.p - ps.begin)); return false; }
+     return true;
++}
++
++bool parse_json(const char* text,size_t n,Json& out,std::string& err) {
++    return parse_json_with_array_limit(text,n,out,err,Json::kJsonArrayKeep);
+ }
+ 
+ // ================================ the model file ================================
+@@ -346,6 +369,21 @@
+ }
+ 
+ FileRange ModelFile::range(const std::string& name) const {
++    // Metadata-only Compact companion: logical ranges are never mapped or
++    // read as physical file contents. The native source must register first.
++    if(meta_loaded_ && (name=="dense"||name=="gguf"||name=="mtp/dense")) {
++        const auto* rec=meta_.get("native_dense_sections");
++        if(rec) {
++            const auto* span=rec->get(name);
++            const auto* off=span?span->get("offset"):nullptr;
++            const auto* n=span?span->get("bytes"):nullptr;
++            if(!(name=="mtp/dense"?meta_.get("native_mtp_dense"):meta_.get("native_dense_map"))||find(name)||!off||!n||
++               off->type!=Json::Type::Int||off->neg||n->type!=Json::Type::Int||n->neg||
++               off->u64()<(1ull<<40)||off->u64()>(2ull<<40)||off->u64()<file_bytes_||
++               !n->u64()||n->u64()>(16ull<<30))return {};
++            return FileRange(path_,off->u64(),n->u64());
++        }
++    }
+     const Section* s = find(name);
+     // an empty section reads as absent (a zero size would mean "to the end of the file")
+     if (s == nullptr || s->bytes == 0) return {};
+@@ -399,19 +437,28 @@
+ bool ModelFile::register_gguf_view(std::string& err) const {
+     const Json* kv = meta_.get("gguf_kv");
+     const Json* tensors = meta_.get("tensors");
+-    const Section* gg = find("gguf");
++    const FileRange gg = range("gguf");
++    const bool native_virtual=meta_.get("native_dense_sections")!=nullptr;
++    if(native_virtual){
++        const auto d=range("dense");
++        if(gg.empty()||d.empty()||
++           (d.offset<=gg.offset ? gg.offset-d.offset<d.bytes : d.offset-gg.offset<gg.bytes)){
++            err="native dense: invalid logical section layout";return false;
++        }
++    }
+     if (kv == nullptr || !kv->is_object() || tensors == nullptr || !tensors->is_object()) {
+         err = path_ + ": meta has no gguf_kv / tensors";
+         return false;
+     }
+     auto view = std::make_shared<VirtualGguf>();
++    if(native_virtual)view->logical_file_size=gg.offset+gg.bytes;
+     for (const auto& [k, v] : kv->members) view->meta.emplace(k, meta_value(v));
+     auto is_nonneg_int = [](const Json* j) { return j != nullptr && j->type == Json::Type::Int && !j->neg; };
+     for (const auto& [name, t] : tensors->members) {
+         const Json* type_id = t.get("type_id");
+         const Json* shape = t.get("shape");
+         const Json* off = t.get("offset");
+-        if (gg == nullptr || !is_nonneg_int(type_id) || type_id->u64() > std::numeric_limits<uint32_t>::max() ||
++        if (gg.empty() || !is_nonneg_int(type_id) || type_id->u64() > std::numeric_limits<uint32_t>::max() ||
+             shape == nullptr || !shape->is_array() || !is_nonneg_int(off) ||
+             shape->items.empty() || shape->items.size() > 4 || shape->count != shape->items.size()) {
+             err = path_ + ": meta.tensors['" + name + "'] is malformed (or there is no gguf section)";
+@@ -428,25 +475,25 @@
+         }
+         ti.type = (uint32_t) type_id->u64();
+         // a tensor may name another section (the Engram table); its offset is relative to that section
+-        const Section* sec = gg;
++        FileRange sec = gg;
+         if (const Json* sn = t.get("section"); sn != nullptr && sn->is_string()) {
+-            sec = find(sn->s);
+-            if (sec == nullptr) {
++            sec = range(sn->s);
++            if (sec.empty() || native_virtual) {
+                 err = path_ + ": tensor " + name + " names a missing section " + sn->s;
+                 return false;
+             }
+         }
+-        if (off->u64() > sec->bytes) {
++        if (off->u64() > sec.bytes) {
+             err = path_ + ": tensor " + name + " runs past the end of its section";
+             return false;
+         }
+         if (const Json* nb = t.get("bytes")) {
+-            if (!is_nonneg_int(nb) || nb->u64() > sec->bytes - off->u64()) {
++            if (!is_nonneg_int(nb) || nb->u64() > sec.bytes - off->u64()) {
+                 err = path_ + ": tensor " + name + " runs past the end of its section";
+                 return false;
+             }
+         }
+-        ti.offset = sec->offset + off->u64();
++        ti.offset = sec.offset + off->u64();
+         view->tensors.push_back(std::move(ti));
+     }
+     gguf_register_virtual(path_, std::move(view));
+@@ -464,6 +511,7 @@
+     s.mtp_dense = m.range("mtp/dense");
+     s.mtp_dense_index = m.range("mtp/dense.index");
+     s.mtp_experts = m.range("mtp/experts");
++    s.mtp_experts_layout = m.range("mtp/experts.layout");
+     s.mtp_draft_vocab = m.range("mtp/draft_vocab");
+     s.dflash2 = {};
+     if (const Json* df = m.meta().get("dflash2"))
+diff --git a/src/models/qwen4exp/conversation/conversation_snapshot.cpp b/src/models/qwen4exp/conversation/conversation_snapshot.cpp
+--- a/src/models/qwen4exp/conversation/conversation_snapshot.cpp
++++ b/src/models/qwen4exp/conversation/conversation_snapshot.cpp
+@@ -372,6 +372,7 @@
+     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
+     Layout l{};
+     if (!layout(st, g, upto, index, l, error) || !backed(st, l, error)) return false;
++    if(!basalt::kernels::sm86_ward_invalidate(st.ward)){error="Ward invalidation failed";return false;}
+     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+     const auto dst = pools(st);
+     for (size_t i = 0; i < src.size(); ++i) {
+@@ -396,6 +397,7 @@
+         if (!layout(st, g, upto, targets[j].include_index, l, error) || !valid(st, l, upto, error) ||
+             !backed(st, l, error))
+             return false;
++        if(!basalt::kernels::sm86_ward_invalidate(st.ward)){error="Ward invalidation failed";return false;}
+         dst[j] = pools(st);
+         sizes[j] = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+         for (size_t i = 0; i < sizes[j].size(); ++i) {
+@@ -446,6 +448,7 @@
+         error = "conversation snapshot: the two sessions' K/V layouts differ";
+         return false;
+     }
++    if(!basalt::kernels::sm86_ward_invalidate(to.ward)){error="Ward invalidation failed";return false;}
+     const auto src = pools(from);
+     const auto dst = pools(to);
+     const std::array<size_t,5> sizes = {a.data, a.value_data, a.scales, a.value_scales, a.pooled};
+diff --git a/src/models/qwen4exp/conversation/conversation_state.cpp b/src/models/qwen4exp/conversation/conversation_state.cpp
+--- a/src/models/qwen4exp/conversation/conversation_state.cpp
++++ b/src/models/qwen4exp/conversation/conversation_state.cpp
+@@ -278,6 +278,8 @@
+     if (!conversation_checkpoint_validate(c, ss, g, error)) return false;
+     ConversationStateSizes z;
+     if (!conversation_session_sizes(g, ss, z, error)) return false;
++    for(size_t j=0;j<owned_qsa(ss);++j)
++        if(!basalt::kernels::sm86_ward_invalidate(owned(ss,j).ward)){error="Ward invalidation failed";return false;}
+     if (!checkpoint_copy_in(state_segments<const uint8_t>(c, ss, z), nullptr, error)) return false;
+     if (!c.ids.empty()) {   // the indexer's spare pooled row is a copy of the partial block's dead keys
+         const size_t row = c.ids.size() / basalt::kernels::qsa_real_shapes().idx_block;
+diff --git a/src/models/qwen4exp/load/cache_size.cpp b/src/models/qwen4exp/load/cache_size.cpp
+--- a/src/models/qwen4exp/load/cache_size.cpp
++++ b/src/models/qwen4exp/load/cache_size.cpp
+@@ -9,6 +9,7 @@
+ #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+ #include "window_rows.hpp"
+ #include "context.hpp"
++#include "sm86_auto_runtime.hpp"
+ #include "pin_plan.hpp"
+ #include <chrono>
+ #include <thread>
+@@ -301,6 +302,26 @@
+                 o.expert_cache = (int) s2;
+             }
+         }
++        // Respect explicit cache counts. Only cap an auto cache, after
++        // resident/weight loads, using the current Windows commit headroom.
++        if(hw_auto::eligible(o) && o.expert_cache>0) {
++            const auto m=hw_auto::memory();
++            const uint64_t host_prefill=hw_auto::host_prompt_bytes(
++                o.prefill_auto ? (std::max)(int64_t(8192),(std::min)(o.prefill_auto_max,o.max_context)) : o.prefill_chunk,
++                g.n_embd);
++            const uint64_t host_late=hw_auto::sum(host_prefill,o.prompt_cache>0?
++                uint64_t((std::max)(int64_t(0),o.checkpoint_pool_mib))*hw_auto::MiB:0);
++            const uint64_t budget=hw_auto::cache_budget(m,uint64_t(o.expert_cache)*cache_slot_bytes,
++                basalt::platform::ram_reserve(),host_late,uint64_t((std::max)(int64_t(0),late_b+draft_bind)));
++            const int64_t bounded=int64_t(budget/cache_slot_bytes);
++            if(bounded<o.expert_cache) {
++                basalt::log::info("basalt generate","SM86 auto: commit-aware cache %d -> %lld slots",o.expert_cache,(long long)bounded);
++                if(bounded<min_slots)return fatal_start_error(
++                    "SM86 auto: insufficient commit for minimum cache and host buffers"+
++                    basalt::platform::commit_headroom_note());
++                o.expert_cache=int(bounded);
++            }
++        }
+         if (o.expert_cache == 0) {
+             // what is short, and what makes room: the numbers a small card picks from
+             const int64_t at_reserve = o.vram_reserve_given ? o.vram_reserve_mib
+diff --git a/src/models/qwen4exp/load/context.hpp b/src/models/qwen4exp/load/context.hpp
+--- a/src/models/qwen4exp/load/context.hpp
++++ b/src/models/qwen4exp/load/context.hpp
+@@ -24,6 +24,7 @@
+     std::vector<basalt::program::GpuCard>* chosen_cards = nullptr;
+     basalt::core::ModelSources* srcs = nullptr;
+     basalt::core::ModelFile* model_file = nullptr;
++    const basalt::core::Json* dflash2_meta = nullptr;
+     const basalt::core::PackFiles* pack_files = nullptr;
+     const basalt::core::ExpertFiles* expert_files = nullptr;
+     bool* split_want = nullptr;
+diff --git a/src/models/qwen4exp/load/resident_load.cpp b/src/models/qwen4exp/load/resident_load.cpp
+--- a/src/models/qwen4exp/load/resident_load.cpp
++++ b/src/models/qwen4exp/load/resident_load.cpp
+@@ -1,5 +1,6 @@
+ #include "basalt/models/qwen4exp/shared_names.hpp"
+ #include "context.hpp"
++#include "basalt/core/diag.hpp"
+ 
+ namespace basalt::models::qwen4exp::generate {
+ 
+@@ -140,10 +141,35 @@
+             if (up > cap && funded(up)) chunk_cap = up;
+             auto_ceiling = std::max<int64_t>(8192, chunk_cap);
+         }
++        if (!resident_ok && basalt::core::exp_flag("sm86_gpu_experts", 0) != 0)
++            return fatal_start_error("sm86_gpu_experts: resident complement unavailable: " + err);
+         if (resident_ok) {
+             // the copy is registered with the driver once the pass has filled it, and what it pinned then sizes the loans
+             context.after->push_back([&](std::string& e) {
+                 if (!src.finish_complement(context.loader->unbuffered(), e)) return false;
++                if (basalt::core::exp_flag("sm86_gpu_experts", 0) != 0) {
++                    // A fixed GPU arithmetic request may not silently start with file-backed or pageable misses.
++                    if (!src.complement_pinned() || src.pinned_bytes() < src.resident_bytes()) {
++                        e = "sm86_gpu_experts: the entire expert RAM complement and exchange spares must be GPU-mapped";
++                        return false;
++                    }
++                    // The initial complement must also fund the slots the configured maximum KV can give up.
++                    // A count of planned copies alone is not proof: check every actual owner and its mapping.
++                    const int64_t first = xcache.full_slots() - kv_tail_slots;
++                    for (int64_t l = 0; l < g.n_layers; ++l)
++                        for (int64_t x = 0; x < g.n_expert; ++x) {
++                            const int32_t slot = xcache.slot_of(l, x);
++                            if ((slot < 0 || (kv_tail_slots > 0 && slot >= first)) &&
++                                src.device_alias(l, x) == nullptr) {
++                                e = slot < 0
++                                    ? "sm86_gpu_experts: a nonresident expert has no pinned GPU mapping"
++                                    : "sm86_gpu_experts: the RAM budget cannot back the configured maximum-context KV tail";
++                                return false;
++                            }
++                        }
++                    basalt::log::info("basalt generate", "SM86 stable GPU experts: all misses and %lld reserved KV-tail slots have mapped RAM copies",
++                                     (long long) kv_tail_slots);
++                }
+                 if (o.serve) basalt::platform::watch_resident_ram(true, src.resident_bytes());
+                 basalt::log::info("basalt generate", "resident RAM mode: %.2f GiB of experts in RAM (%s), %lld in the GPU "
+                                      "cache; adaptive swaps %s",
+diff --git a/src/models/qwen4exp/load/resident_plan.cpp b/src/models/qwen4exp/load/resident_plan.cpp
+--- a/src/models/qwen4exp/load/resident_plan.cpp
++++ b/src/models/qwen4exp/load/resident_plan.cpp
+@@ -175,7 +175,9 @@
+             for (size_t i = 0; ok && i < parts.size(); ++i)
+                 ok = basalt::core::CheckpointBytes::allocator_type::reserve(parts[i], cb.keep, &basalt::core::kCheckpointPin);
+         }
+-        if (!ok) return fatal_start_error("out of host memory for the prompt path's and the checkpoints' buffers");
++        if (!ok) return fatal_start_error("out of host memory for the prompt path's and the checkpoints' buffers (chunk "+
++            std::to_string(chunk_max)+", checkpoint pool "+std::to_string(o.checkpoint_pool_mib)+" MiB)"+
++            basalt::platform::commit_headroom_note());
+     }
+     // the GPU cache's last slots are lent to the prompt path (and the elastic KV): their experts are kept in RAM too
+     int64_t lend_from = -1;
+diff --git a/src/models/qwen4exp/load/sessions.cpp b/src/models/qwen4exp/load/sessions.cpp
+--- a/src/models/qwen4exp/load/sessions.cpp
++++ b/src/models/qwen4exp/load/sessions.cpp
+@@ -493,7 +493,7 @@
+     // the block drafter (the pack's dflash2 section) in place of the MTP: one ring set per slot
+     basalt::core::Dflash2Drafter dflash2;
+     if (!o.dflash2.empty() && o.spec >= 2 &&
+-        !dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), g, std::max(o.batch, 1),
++        !dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, *context.dflash2_meta, g, std::max(o.batch, 1),
+                       basalt::models::qwen4exp::window_rows(o), err)) {
+         basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
+         return 1;
+diff --git a/src/models/qwen4exp/load/sm86_auto_policy.hpp b/src/models/qwen4exp/load/sm86_auto_policy.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/models/qwen4exp/load/sm86_auto_policy.hpp
+@@ -0,0 +1,37 @@
++// Pure sizing rules. No CUDA, system calls or allocations here.
++#pragma once
++#include <algorithm>
++#include <cstdint>
++namespace basalt::models::qwen4exp::hw_auto {
++constexpr uint64_t MiB=1ull<<20, GiB=1ull<<30;
++inline uint64_t sub(uint64_t a,uint64_t b) {return a>b?a-b:0;}
++inline uint64_t sum(uint64_t a,uint64_t b) {return a>UINT64_MAX-b?UINT64_MAX:a+b;}
++struct Memory {
++    uint64_t ram_available=0, ram_total=0, commit_free=0;
++    bool commit_known=false;
++};
++// Before the compact arena is loaded: leave reserve plus a conservative 2 GiB
++// for dense mappings, runtime overhead, checkpoints and later prompt buffers.
++inline int64_t compact_chunk(Memory m,uint64_t arena,uint64_t reserve,int64_t context,int64_t ceiling) {
++    uint64_t fixed=sum(sum(arena,reserve),2*GiB);
++    uint64_t room=sub(m.ram_available,fixed);
++    if(m.commit_known)room=(std::min)(room,sub(m.commit_free,fixed));
++    int64_t chunk=room>=8*GiB?1024:room>=4*GiB?512:256;
++    return (std::max)(int64_t(0),(std::min)({chunk,context,ceiling}));
++}
++// Additional device allocations on Windows may consume system commit.
++// At cache sizing time the arena and weights already exist: do not charge
++// them again. Retain the greater of the configured system reserve and 3 GiB,
++// plus unallocated runtime/host buffers. Unknown commit leaves VRAM sizing alone.
++inline uint64_t cache_budget(Memory m,uint64_t gpu_room,uint64_t reserve,uint64_t late_host,uint64_t late_device) {
++    if(!m.commit_known)return gpu_room;
++    uint64_t leave=sum(sum((std::max)(reserve,3*GiB),late_host),late_device);
++    return (std::min)(gpu_room,sub(m.commit_free,leave));
++}
++inline uint64_t host_prompt_bytes(int64_t chunk,int64_t embd) {
++    if(chunk<=0||embd<=0)return 0;
++    // Two PLE float staging buffers; no peer handoff in this single GPU policy.
++    if(uint64_t(chunk)>UINT64_MAX/8/uint64_t(embd))return UINT64_MAX;
++    return uint64_t(chunk)*uint64_t(embd)*8;
++}
++}
+diff --git a/src/models/qwen4exp/load/sm86_auto_runtime.hpp b/src/models/qwen4exp/load/sm86_auto_runtime.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/models/qwen4exp/load/sm86_auto_runtime.hpp
+@@ -0,0 +1,41 @@
++#pragma once
++#include "sm86_auto_policy.hpp"
++#include "basalt/platform/memory.hpp"
++#include "basalt/core/diag.hpp"
++#include "basalt/core/gpu_mem_info.hpp"
++#include "basalt/models/qwen4exp/options.hpp"
++#if defined(_WIN32)
++#include "basalt/platform/win.hpp"
++#endif
++namespace basalt::models::qwen4exp::hw_auto {
++inline bool enabled() {
++#if BASALT_CUDA_CC == 86
++    return basalt::core::exp_flag("sm86_hw_auto",0)==1;
++#else
++    return false;
++#endif
++}
++inline bool eligible(const Options& o) {
++    if(!enabled() || o.gpus.mode!=basalt::program::GpuMode::One || o.batch>1 || o.max_running>1)return false;
++    int dev=0;cudaDeviceProp p{};
++    if(cudaGetDevice(&dev)!=cudaSuccess || cudaGetDeviceProperties(&p,dev)!=cudaSuccess) {
++        (void)cudaGetLastError();return false;
++    }
++    return p.major==8 && p.minor==6;
++}
++inline Memory memory() {
++    Memory m;
++    m.ram_available=basalt::platform::available_memory();
++    m.ram_total=basalt::platform::total_physical_memory();
++#if defined(_WIN32)
++    MEMORYSTATUSEX ms{};ms.dwLength=sizeof(ms);
++    if(GlobalMemoryStatusEx(&ms)) {
++        m.commit_known=true;m.commit_free=ms.ullAvailPageFile;
++    }
++#endif
++    return m;
++}
++inline void default_exp(const char* key,double v) {
++    basalt::core::diagnostics().exp.emplace(key,v);
++}
++}
+diff --git a/src/models/qwen4exp/load/vision.cpp b/src/models/qwen4exp/load/vision.cpp
+--- a/src/models/qwen4exp/load/vision.cpp
++++ b/src/models/qwen4exp/load/vision.cpp
+@@ -55,7 +55,14 @@
+             pio.keepalive_window_s = 60.0;
+             if (pio.mode != basalt::kernels::PleIo::Direct) pio.keepalive_ms = 0;
+         }
+-        if (!ple_table.open(o.model, err, pio)) {
++        std::string ple_path=o.model;
++        if(const auto* pr=context.model_file->meta().get("native_strata_ple")){
++            const auto* p=pr->get("path");
++            if(!p||!p->is_string())return fatal_start_error("native Strata: missing PLE path");
++            ple_path=p->s;
++            basalt::log::info("basalt ple","native external table: %s",ple_path.c_str());
++        }
++        if (!ple_table.open(ple_path, err, pio)) {
+             return fatal_start_error(err);
+         }
+         // a token's sixteen rows are one hidden-wide vector: the table's row width is the model's (n_embd / 16)
+@@ -69,7 +76,7 @@
+             // --ple-io direct's random reads (up to --ple-inflight at once) are for SSDs; a rotational disk can take
+             // longer than the stall watchdog's limit for one prompt chunk's rows.  Recommended, not forced.
+             std::string dev;
+-            if (basalt::platform::disk_rotational(o.model, dev) == 1)
++            if (basalt::platform::disk_rotational(ple_path, dev) == 1)
+                 basalt::log::warn("basalt generate", "the n-gram table (%s) is on a rotational disk (%s): "
+                                      "--ple-io direct reads it at random and can stall a prompt for minutes. "
+                                      "--ple-io ram (it then needs RAM for the table) or the model on an SSD is "
+diff --git a/src/models/qwen4exp/load/weights.cpp b/src/models/qwen4exp/load/weights.cpp
+--- a/src/models/qwen4exp/load/weights.cpp
++++ b/src/models/qwen4exp/load/weights.cpp
+@@ -58,7 +58,7 @@
+     uint64_t df_bytes = 0;
+     if (planned && !o.dflash2.empty() && o.spec >= 2) {
+         basalt::core::Dflash2Config dc;
+-        if (!basalt::core::Dflash2Config::from_meta(context.model_file->meta(), g, srcs.dflash2.bytes, dc, err)) {
++        if (!basalt::core::Dflash2Config::from_meta(*context.dflash2_meta, g, srcs.dflash2.bytes, dc, err)) {
+             basalt::log::error("basalt generate", "%s", err.c_str());
+             return 1;
+         }
+diff --git a/tests/core/progress_wait_test.cpp b/tests/core/progress_wait_test.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/core/progress_wait_test.cpp
+@@ -0,0 +1,30 @@
++#include "basalt/core/progress_wait.hpp"
++#include <chrono>
++#include <cstdio>
++#include <future>
++#include <thread>
++
++int main() {
++    using namespace std::chrono_literals;
++    std::atomic<uint64_t> completed{0};
++    std::promise<bool> promise;
++    auto work = promise.get_future();
++    auto& beats = basalt::core::progress().beats;
++    const auto initial = beats.load();
++    auto waiter = std::async(std::launch::async, [&] { basalt::core::progress_wait(work, completed); });
++    std::this_thread::sleep_for(350ms);
++    bool fail = beats.load() != initial;
++    completed.fetch_add(1);
++    const auto deadline = std::chrono::steady_clock::now() + 2s;
++    while (beats.load() == initial && std::chrono::steady_clock::now() < deadline)
++        std::this_thread::sleep_for(10ms);
++    fail |= beats.load() == initial;
++    const auto after_read = beats.load();
++    std::this_thread::sleep_for(350ms);
++    fail |= beats.load() != after_read;
++    promise.set_value(true);
++    waiter.get();
++    fail |= !work.get() || beats.load() <= after_read;
++    std::printf("progress_wait: %s (idle waits do not beat, completed reads and finished work do)\n", fail ? "FAILED" : "OK");
++    return fail ? 1 : 0;
++}

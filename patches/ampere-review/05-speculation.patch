@@ -1,0 +1,643 @@
+diff --git a/include/basalt/models/qwen4exp/decode/dflash2.hpp b/include/basalt/models/qwen4exp/decode/dflash2.hpp
+--- a/include/basalt/models/qwen4exp/decode/dflash2.hpp
++++ b/include/basalt/models/qwen4exp/decode/dflash2.hpp
+@@ -246,6 +246,7 @@
+     kernels::CandidateDraw* d_draws_ = nullptr;   // [kBatchSlots] per-slot CandidateDraw on device
+     kernels::CandidateDraw* h_draws_ = nullptr;   // pinned host staging for d_draws_
+     int64_t sel_rows_ = 0;
++    bool selector_q4_ = false;
+     float* conf_ = nullptr;
+     int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned
+     float* h_conf_ = nullptr;
+diff --git a/include/basalt/models/qwen4exp/kernels/ngram.hpp b/include/basalt/models/qwen4exp/kernels/ngram.hpp
+--- a/include/basalt/models/qwen4exp/kernels/ngram.hpp
++++ b/include/basalt/models/qwen4exp/kernels/ngram.hpp
+@@ -25,6 +25,7 @@
+ #include "basalt/artifact/gguf_reader.hpp"
+ #include "basalt/models/qwen4exp/shape.hpp"
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <string>
+ 
+@@ -209,10 +210,20 @@
+     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not
+     /// while a single-token `issue` is pending.  The mapped mode gathers row by row.
+     bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
++    // A3B's IQ4_NL rows are 4 x 18 bytes. Preserve the existing batch
++    // reader/prefetch tickets; return compact bytes in token/head order.
++    bool compact_iq4_ready() const;
++    bool gather_compact_iq4(const uint32_t* rows,size_t n_tokens,uint8_t* out,std::string& err);
++    // Prompt-side independent ticket: no access to the decode ring.
++    bool gather_compact_iq4_rows(const uint32_t* rows,size_t n_tokens,uint8_t* out,
++                                 std::string& err,std::atomic<uint64_t>* completed=nullptr);
++
++
+     /// Same result as `gather_batch`, but it issues and collects only its own request: it never touches the
+     /// prefetch ring or the single-token slot, so a prompt read on another thread cannot collect, or wait on,
+     /// the decode path's prefetches. Safe to call concurrently with the decode path's methods.
+-    bool gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
++    bool gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err,
++                     std::atomic<uint64_t>* completed = nullptr);
+     /// Reads the rows of `n_tokens` tokens (16 each) into the reader's row cache and discards them, so a later
+     /// `gather_rows` of the same rows is served from memory.  Direct mode only (no-op otherwise); the gathered
+     /// values are unchanged.  Safe to call concurrently with `gather_rows`.
+diff --git a/include/basalt/ngram/ple_reader.hpp b/include/basalt/ngram/ple_reader.hpp
+--- a/include/basalt/ngram/ple_reader.hpp
++++ b/include/basalt/ngram/ple_reader.hpp
+@@ -19,6 +19,7 @@
+ 
+ #include "basalt/platform/direct_file.hpp"
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <string>
+ #include <vector>
+@@ -76,7 +77,8 @@
+     Ticket issue(const uint32_t* rows, size_t n, uint8_t* out_raw);
+ 
+     /// Block until every row of the ticket is in `out_raw`. Returns false on an I/O error (message in `err`).
+-    bool collect(Ticket t, std::string& err);
++    // Count only completed pages belonging to this foreground ticket.
++    bool collect(Ticket t, std::string& err, std::atomic<uint64_t>* completed = nullptr);
+     /// Whether every row of the ticket has landed, without waiting: `collect` would return at once. True for a ticket
+     /// the reader does not know and while a read has failed, so the `collect` that follows reports either.
+     bool ready(Ticket t) const;
+diff --git a/include/basalt/spec/draft_policy.hpp b/include/basalt/spec/draft_policy.hpp
+--- a/include/basalt/spec/draft_policy.hpp
++++ b/include/basalt/spec/draft_policy.hpp
+@@ -27,8 +27,26 @@
+ #pragma once
+ 
+ #include <array>
++#include <cmath>
++#include <algorithm>
+ 
+ namespace basalt::spec {
++
++// Explicit reference policy: raw cumulative DFlash2 probability, as in
++// Strata 0.1.77. Invalid values stop proposals; verification is unchanged.
++inline int raw_conf_window(const float* chance, int n, int cap, double th) {
++    cap = std::max(1, cap);
++    int t = 1;
++    double chain = 1.0;
++    while (chance && t < cap && t - 1 < n) {
++        const double p = chance[t-1];
++        if (!std::isfinite(p) || p < 0.0 || p > 1.0) break;
++        chain *= p;
++        if (chain < th) break;
++        ++t;
++    }
++    return t;
++}
+ 
+ class DraftPolicy {
+ public:
+@@ -51,6 +69,12 @@
+ 
+     /// A drafter with stated chances: the window (1 + up to `n` drafts) with the most expected tokens per ms.
+     int window(const float* chance, int n) const;
++    // SpecMoEOff-inspired adaptive limit for a neural draft window that has
++    // already passed its own confidence rule. cap includes the anchor.
++    // Measured round cost uses the existing context-sensitive cost model;
++    // no second latency estimate and no timing in reproducible mode.
++    int dynamic_window(const float* chance, int n, int cap);
++    double dynamic_acceptance() const { return dyn_alpha_; }
+     /// Whether window(chance, n) can hold draft `j` (from 0) when only the chances of drafts 0..j are known: the later
+     /// ones are taken at the best rate a stated chance can have. False means every window of those drafts leaves draft j
+     /// out, so a drafter that makes its drafts in turn can stop before it.
+@@ -90,6 +114,8 @@
+     std::array<double, kMaxT + 1> base_{}, base_n_{};      // by window size; rounds behind it
+     std::array<long, kMaxT + 1> seen_{};                   // the round each size was last measured
+     long round_ = 0;
++    double dyn_alpha_ = 0.70;
++    int dyn_observations_ = 0, dyn_dwell_ = 0, dyn_t_ = 0;
+     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
+     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
+     std::array<double, kChanceBins> c_ok_{}, c_n_{};       // drafter drafts accepted / tested, by stated chance, decayed
+diff --git a/src/models/qwen4exp/decode/mtp/common.hpp b/src/models/qwen4exp/decode/mtp/common.hpp
+--- a/src/models/qwen4exp/decode/mtp/common.hpp
++++ b/src/models/qwen4exp/decode/mtp/common.hpp
+@@ -25,6 +25,7 @@
+ #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+ #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
+ #include "basalt/kernels/native_mmvq.hpp"
++#include "basalt/kernels/iq_kernels.hpp"
+ #include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
+ #include "basalt/models/qwen4exp/kernels/native_rope.hpp"
+ #include "basalt/models/qwen4exp/kernels/native_router.hpp"
+diff --git a/src/models/qwen4exp/decode/mtp/forward.cpp b/src/models/qwen4exp/decode/mtp/forward.cpp
+--- a/src/models/qwen4exp/decode/mtp/forward.cpp
++++ b/src/models/qwen4exp/decode/mtp/forward.cpp
+@@ -1,3 +1,6 @@
++#if BASALT_CUDA_CC == 86
++#include "strata/kernels/q4s_expert.hpp"
++#endif
+ #include "common.hpp"
+ #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+ #include "basalt/kernels/q80_screen.hpp"
+@@ -263,11 +266,25 @@
+             else   // the generic top-k kernel for any other expert and pick count, or unrenormalised weights
+                 router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs, g.norm_topk);
+         }
+-        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff), grp_ptr_,
++        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_blob_bytes_, grp_ptr_,
+                            grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+-        quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
+-        moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
+-                       hit_xs_, hit_scratch_, parts_, cs);
++#if BASALT_CUDA_CC == 86
++        if(native_expert_type_==150) {
++            strata::kernels::q4s_fwht128(mixed_,reinterpret_cast<float*>(hit_xq_),(int)T,(int)N,cs);
++            strata::kernels::q4s_expert_grouped(grp_ptr_,grp_start_,grp_counts_,hit_dst_,hit_slot_,
++                T*K,T*K,reinterpret_cast<const float*>(hit_xq_),hit_scratch_,parts_,(int)N,(int)g.n_ff,cs);
++        } else
++#endif
++        if (native_expert_type_ >= 0) {
++            const auto L = native_expert_layout(native_expert_type_, native_expert_type_, N, g.n_ff);
++            native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
++            native_expert_grouped(L, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, T * K, T * K,
++                                  hit_xq_, hit_scratch_, parts_, cs);
++        } else {
++            quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
++            moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
++                           hit_xs_, hit_scratch_, parts_, cs);
++        }
+         NativeSharedWeights nsw;
+         nsw.gate_type = GGML_Q8_0; nsw.gate_data = q8("mlp.shared_expert.gate_proj.weight");
+         nsw.up_type = GGML_Q8_0; nsw.up_data = q8("mlp.shared_expert.up_proj.weight");
+diff --git a/src/models/qwen4exp/decode/mtp/head.cpp b/src/models/qwen4exp/decode/mtp/head.cpp
+--- a/src/models/qwen4exp/decode/mtp/head.cpp
++++ b/src/models/qwen4exp/decode/mtp/head.cpp
+@@ -28,7 +28,13 @@
+ }  // namespace
+ 
+ int MtpDrafter::q4_mode() const {
+-    if (q4_mode_ < 0) const_cast<MtpDrafter*>(this)->q4_mode_ = (int) exp_flag("mtp_q4head", 0);
++    if(q4_mode_<0) {
++        const int chosen=(int)exp_flag("mtp_q4head",-1);
++        const bool automatic=BASALT_CUDA_CC==86 && g_ && g_->n_embd==2048 &&
++            basalt::kernels::q80_screen_supported((int)g_->n_embd) &&
++            exp_flag("sm86_mtp_auto_screen",0)==1;
++        const_cast<MtpDrafter*>(this)->q4_mode_=chosen>=0?chosen:(automatic?3:0);
++    }
+     return q4_mode_;
+ }
+ 
+@@ -137,7 +143,10 @@
+             err = "mtp: the draft head's screen does not fit";
+             return false;
+         }
+-        cudaMemset(screen_scr_, 0, xb);
++        if(cudaMemset(screen_scr_,0,xb)!=cudaSuccess ||
++           cudaStreamSynchronize(nullptr)!=cudaSuccess) {
++            err="mtp: screen scratch initialization failed";return false;
++        }
+         basalt::kernels::q80_screen_pack(head->weights(), (int) g_->n_embd, n_vocab_, screen_, nullptr, head->planes());
+         cudaDeviceSynchronize();
+         vram_ += sb + xb;
+diff --git a/src/models/qwen4exp/decode/mtp/load.cpp b/src/models/qwen4exp/decode/mtp/load.cpp
+--- a/src/models/qwen4exp/decode/mtp/load.cpp
++++ b/src/models/qwen4exp/decode/mtp/load.cpp
+@@ -1,3 +1,7 @@
++#if BASALT_CUDA_CC == 86
++#include "strata/kernels/q4s_expert.hpp"
++#include "q4s_source.hpp"
++#endif
+ #include "basalt/core/gpu_mem_info.hpp"
+ #include "basalt/core/device_copy.hpp"
+ #include "common.hpp"
+@@ -34,6 +38,26 @@
+     if (ple_ss_ == nullptr) ple_ss_ = &ss;
+     max_t_ = max_t;
+     draft_vocab_ = files.draft_vocab;
++    int64_t expert_count = 0;
++    if (!expert_storage(files, g, expert_count, expert_blob_bytes_, native_expert_type_, err) || expert_count != g.n_expert) {
++        if (err.empty()) err = "mtp: inconsistent expert count";
++        return false;
++    }
++    const bool q4s_mtp=native_expert_type_==150;
++#if BASALT_CUDA_CC == 86
++    if(q4s_mtp && !strata::kernels::q4s_init(device_)) {
++        err="mtp: Q4S device lookup initialization failed";return false;
++    }
++#else
++    if(q4s_mtp){err="mtp: Q4S requires SM86 build";return false;}
++#endif
++    if (!q4s_mtp && native_expert_type_ >= 0 &&
++        (!basalt::kernels::native_expert_supported(native_expert_type_, native_expert_type_, g.n_embd, g.n_ff) ||
++         basalt::kernels::native_expert_layout(native_expert_type_, native_expert_type_, g.n_embd, g.n_ff).bytes != expert_blob_bytes_)) {
++        err = "mtp: unsupported native expert kernel layout"; return false;
++    }
++    basalt::log::info("basalt mtp", "expert format %s, %lld experts, %llu bytes per expert",
++        q4s_mtp ? "Q4S" : native_expert_type_ >= 0 ? "IQ4_NL" : "Q2_0", (long long) expert_count, (unsigned long long) expert_blob_bytes_);
+     if (max_t < 1 || max_t > kMtpChainMax) { err = "mtp: max_t out of range"; return false; }
+     // the two reads below are the whole "drafter files" cost; reported apart from the rest of the stage
+     const auto t_files = std::chrono::steady_clock::now();
+@@ -44,6 +68,8 @@
+         if (files.dense.empty() || !files.dense.exists()) { err = "mtp: cannot read " + files.dense.path; return false; }
+         const int dense_file = plan.file(files.dense.path);
+         const uint64_t dense_in = files.dense.size();
++        for (const Tensor& t : tensors_)
++            if (t.off > dense_in || t.bytes > dense_in - t.off) { err = "mtp: invalid dense tensor span: " + t.name; return false; }
+         uint64_t dense_size = dense_in;
+         std::vector<uint64_t> from;   // each tensor's offset in the file's dense section, before it is re-placed
+         const bool hc8_out = basalt::kernels::hc8_only() && !hc_fp8_loaded();
+@@ -102,19 +128,40 @@
+     }
+     // ---- the routed experts, one Q2_0 blob each
+     {
+-        const uint64_t bytes = (uint64_t) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+-        if (files.experts.empty() || !files.experts.exists() || files.experts.size() < bytes) {
++        const uint64_t bytes = (uint64_t) g.n_expert * expert_blob_bytes_;
++        const bool direct = q4s_mtp && files.experts.whole() && files.experts.path.size()>=7 &&
++            files.experts.path.compare(files.experts.path.size()-7,7,".strata")==0;
++        if (files.experts.empty() || !files.experts.exists() || (!direct && files.experts.size() < bytes)) {
+             err = "mtp: " + files.experts.path + " is missing or shorter than the draft layer's experts";
+             return false;
+         }
+         if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the draft layer's experts do not fit in VRAM"; return false; }
+-        LoadItem it;
+-        it.file = plan.file(files.experts.path);
+-        it.off = files.experts.offset;
+-        it.bytes = bytes;
+-        it.dev = experts_;
+-        it.device = device_;
+-        plan.add(it);
++        if (direct) {
++#if BASALT_CUDA_CC == 86
++            basalt::compat::Q4sExpertSource source;
++            if(!source.open(files.experts.path,1,256,true,err))return false;
++            std::vector<uint8_t> slot((size_t)expert_blob_bytes_);
++            for(int e=0;e<256;++e) {
++                size_t written=0;
++                if(!source.copy_blob_into(0,e,slot.data(),slot.size(),written,err))return false;
++                std::memset(slot.data()+written,0,slot.size()-written);
++                const auto rc=cudaMemcpy((uint8_t*)experts_+uint64_t(e)*expert_blob_bytes_,
++                    slot.data(),slot.size(),cudaMemcpyHostToDevice);
++                if(rc!=cudaSuccess){err=std::string("mtp: native Strata upload: ")+cudaGetErrorString(rc);return false;}
++            }
++            basalt::log::info("basalt mtp","native Strata experts uploaded directly (256 slots)");
++#else
++            err="mtp: native Strata requires SM86";return false;
++#endif
++        } else {
++            LoadItem it;
++            it.file = plan.file(files.experts.path);
++            it.off = files.experts.offset;
++            it.bytes = bytes;
++            it.dev = experts_;
++            it.device = device_;
++            plan.add(it);
++        }
+         vram_ += bytes;
+     }
+     const char* required[] = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
+@@ -265,8 +312,16 @@
+         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
+         grp_ptr_ = b.take<unsigned long long>(T * K); grp_start_ = b.take<int32_t>(T * K + 1);
+         grp_counts_ = b.take<int32_t>(4);
+-        hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
+-        hit_scratch_ = b.take<uint8_t>(basalt::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff));
++        hit_xq_ = b.take<uint8_t>(q4s_mtp ? T*N*sizeof(float) : T*(N/32)*(native_expert_type_>=0?36:34));
++        hit_xs_ = b.take<float>(T*(N/32));
++#if BASALT_CUDA_CC == 86
++        if(q4s_mtp)
++            hit_scratch_=b.take<uint8_t>(strata::kernels::q4s_expert_scratch_bytes(T*K,g.n_ff));
++        else
++#endif
++        hit_scratch_ = b.take<uint8_t>(native_expert_type_ >= 0 ?
++            basalt::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff) :
++            basalt::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff));
+         sh_scratch_ = (float*) b.take<uint8_t>(basalt::kernels::shared_expert_scratch_bytes(g.n_ff));
+         out_ids_ = b.take<int32_t>(T + 4);
+         probs_ = b.take<float>(T + 4);
+@@ -353,9 +408,9 @@
+         cudaMemset(gstamp_, 0, 16);
+     const double files_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_files).count();
+     basalt::log::info("basalt mtp", "draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)",
+-                 (double) vram_ / 1048576.0, (double) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff) / 1048576.0,
++                 (double) vram_ / 1048576.0, (double) g.n_expert * expert_blob_bytes_ / 1048576.0,
+                  (double) tensors_.back().off / 1048576.0, files_s,
+-                 files_s > 0 ? ((double) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff) + (double) tensors_.back().off) /
++                 files_s > 0 ? ((double) g.n_expert * expert_blob_bytes_ + (double) tensors_.back().off) /
+                                    1048576.0 / files_s : 0.0);
+     return true;
+ }
+diff --git a/src/models/qwen4exp/decode/mtp/tensors.cpp b/src/models/qwen4exp/decode/mtp/tensors.cpp
+--- a/src/models/qwen4exp/decode/mtp/tensors.cpp
++++ b/src/models/qwen4exp/decode/mtp/tensors.cpp
+@@ -1,3 +1,7 @@
++#if BASALT_CUDA_CC == 86
++#include "q4s_blob_layout.hpp"
++#include "q4s_source.hpp"
++#endif
+ #include "common.hpp"
+ 
+ namespace basalt::core {
+@@ -44,6 +48,80 @@
+            t.name.find("input_mix_weight_") != std::string::npos && (uint64_t) t.rows * (uint64_t) t.cols * 2 == t.bytes;
+ }
+ 
++// Native IQ4_NL packs carry an explicit layout. Never infer their count using Q2_0.
++bool MtpDrafter::expert_storage(const MtpFiles& files, const ModelGeometry& g, int64_t& count, uint64_t& blob,
++                              int& type, std::string& err) {
++    type = -1;
++    const uint64_t size = files.experts.size();
++    blob = basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
++    if (!files.expert_layout.empty()) {
++        std::vector<uint8_t> data;
++        if (files.expert_layout.size() > 4096 || !read_file(files.expert_layout, data)) {
++            err = "mtp: cannot read expert layout"; return false;
++        }
++        std::istringstream is(std::string(data.begin(), data.end()));
++        std::map<std::string, std::string> fields;
++        std::string k, v;
++        while (is >> k) {
++            if (!(is >> v) || !fields.emplace(k, v).second) { err = "mtp: malformed expert layout"; return false; }
++        }
++        const auto read_num = [&](const char* key) -> uint64_t {
++            const auto it = fields.find(key);
++            if (it == fields.end() || it->second.empty() || it->second.find_first_not_of("0123456789") != std::string::npos)
++                throw std::invalid_argument(key);
++            return std::stoull(it->second);
++        };
++        try {
++#if BASALT_CUDA_CC == 86
++            if (fields.at("format")=="q4s") {
++                if(fields.size()!=7 || read_num("gu_type")!=150 || read_num("d_type")!=150 ||
++                   read_num("n_embd")!=2048 || read_num("n_ff")!=512 ||
++                   g.n_embd!=2048 || g.n_ff!=512 || read_num("n_expert")!=256 || g.n_expert!=256)
++                    throw std::invalid_argument("Q4S geometry");
++                const uint64_t stride=read_num("blob_bytes");
++                if(stride<256 || stride%256 || stride>4ull*1024*1024)
++                    throw std::invalid_argument("Q4S stride");
++                const bool direct = files.experts.whole() && files.experts.path.size()>=7 &&
++                    files.experts.path.compare(files.experts.path.size()-7,7,".strata")==0;
++                if (direct) {
++                    basalt::compat::Q4sExpertSource source;
++                    if(!source.open(files.experts.path,1,256,true,err))return false;
++                    const uint64_t expected=(source.max_blob()+255ull)&~255ull;
++                    if(stride!=expected){err="mtp: native Strata stride mismatch";return false;}
++                    type=150;blob=stride;count=256;return true;
++                }
++                if(size!=256*stride)throw std::invalid_argument("Q4S stride");
++                for(uint32_t e=0;e<256;++e) {
++                    strata::core::Q4sBlobHeader h;
++                    if(!read_range_at(files.experts,e*stride,&h,sizeof(h),err))return false;
++                    if(h.layer!=0 || h.expert!=e || h.sxd_off!=-1 ||
++                       !basalt::compat::q4s_blob_layout_ok(h,(size_t)stride,2048,512)) {
++                        err="mtp: invalid Q4S expert header at "+std::to_string(e);return false;
++                    }
++                }
++                type=150;blob=stride;count=256;return true;
++            }
++#endif
++            if (fields.size() != 7 || fields.at("format") != "native" || read_num("gu_type") != 20 ||
++                read_num("d_type") != 20 || read_num("n_embd") != (uint64_t) g.n_embd ||
++                read_num("n_ff") != (uint64_t) g.n_ff || g.n_embd <= 0 || g.n_ff <= 0 || g.n_embd % 32 || g.n_ff % 32)
++                throw std::invalid_argument("format or geometry");
++            type = 20;
++            blob = (uint64_t) g.n_embd * g.n_ff / 32 * 18 * 3;
++            const uint64_t n = read_num("n_expert");
++            if (read_num("blob_bytes") != blob || n == 0 || n > 4096 || blob == 0 || size / blob != n || size % blob)
++                throw std::invalid_argument("expert count or blob size");
++            count = (int64_t) n;
++            return true;
++        } catch (const std::exception&) {
++            err = "mtp: expert layout must match supported native format and model geometry"; return false;
++        }
++    }
++    if (!blob || !size || size % blob || size / blob > 4096) { err = "mtp: invalid Q2_0 expert section"; return false; }
++    count = (int64_t) (size / blob);
++    return true;
++}
++
+ bool MtpDrafter::plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint64_t& out, std::string& err) {
+     uint64_t dense = files.dense.size();
+     if (hc_fp8_loaded()) {   // the 2048-wide shape: the blob holds no down or up matrix; their FP8 rows beside it
+@@ -60,14 +138,19 @@
+         }
+         dense = kept;
+     }
+-    out = dense + (uint64_t) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
++    int64_t count = 0; uint64_t blob = 0; int type = -1;
++    if (!expert_storage(files, g, count, blob, type, err) || count != g.n_expert) {
++        if (err.empty()) err = "mtp: inconsistent expert count";
++        return false;
++    }
++    out = dense + (uint64_t) count * blob;
+     return true;
+ }
+ 
+ ModelGeometry MtpDrafter::draft_geometry(const MtpFiles& files, const ModelGeometry& g) {
+     ModelGeometry d = g;
+-    const uint64_t blob = basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+-    if (blob > 0 && files.experts.size() >= blob) d.n_expert = (int64_t) (files.experts.size() / blob);
++    int64_t count = 0; uint64_t blob = 0; int type = -1; std::string err;
++    if (expert_storage(files, g, count, blob, type, err)) d.n_expert = count;
+     return d;
+ }
+ 
+diff --git a/src/models/qwen4exp/kernels/ngram.cpp b/src/models/qwen4exp/kernels/ngram.cpp
+--- a/src/models/qwen4exp/kernels/ngram.cpp
++++ b/src/models/qwen4exp/kernels/ngram.cpp
+@@ -645,13 +645,14 @@
+ void ple_gather_set_capture_delay_us(double us) { GatherPool::capture_delay_us.store(us); }
+ #endif
+ 
+-bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
++bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err,
++                           std::atomic<uint64_t>* completed) {
+     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+     if (impl_->mode == PleIo::Direct) {
+         // own ticket and own buffer: nothing here touches the decode path's ring or single-token slot
+         std::vector<uint8_t> raw(n * impl_->rb);
+         const auto ticket = impl_->reader.issue(rows, n, raw.data());
+-        if (!impl_->reader.collect(ticket, err)) return false;
++        if (!impl_->reader.collect(ticket, err, completed)) return false;
+         for (size_t i = 0; i < n; ++i) impl_->decode(rows[i], raw.data() + i * impl_->rb, out + i * impl_->hd);
+         impl_->bytes_read += (uint64_t) n * impl_->rb;
+         return true;
+@@ -725,6 +726,89 @@
+     }
+     wait_prefetches();
+     return gather_rows(rows, n_tokens, out, err);
++}
++
++
++bool PleTable::compact_iq4_ready() const {
++    return is_open() && impl_->fmt==PleFormat::IQ4_NL && impl_->hd==128 && impl_->rb==72;
++}
++
++bool PleTable::gather_compact_iq4(const uint32_t* rows,size_t n_tokens,uint8_t* out,std::string& err) {
++    if(!compact_iq4_ready() || !rows || !out || n_tokens==0 ||
++       n_tokens>Impl::kMaxPrefetch) {
++        err="PLE compact: unsupported layout or window";
++        return false;
++    }
++    const size_t n=n_tokens*PLE_N_HEADS;
++    if(impl_->mode!=PleIo::Direct) {
++        if(impl_->pending){err="PLE compact: single-token issue pending";return false;}
++        if(!impl_->data){err="PLE compact: missing mapped table";return false;}
++        for(size_t i=0;i<n;++i) {
++            uint8_t* dst=out+i*72;
++            if(rows[i]>=impl_->n_rows) {
++                for(int b=0;b<4;++b) {
++                    dst[b*18]=dst[b*18+1]=0;
++                    std::memset(dst+b*18+2,0x88,16);
++                }
++            }
++            else std::memcpy(dst,impl_->data+(size_t)rows[i]*72,72);
++        }
++    } else {
++        basalt::ngram::PleReader::Ticket claimed[Impl::kMaxPrefetch];
++        size_t n_claimed=0;
++        {
++            std::lock_guard<std::mutex> lk(impl_->ring_mu);
++            if(impl_->pending){err="PLE compact: single-token issue pending";return false;}
++            if(impl_->n_prefetch>=n_tokens &&
++               std::memcmp(impl_->prefetch_keys,rows,n*sizeof(uint32_t))==0) {
++                n_claimed=impl_->n_tickets;
++                std::memcpy(claimed,impl_->prefetch_tickets,n_claimed*sizeof(claimed[0]));
++                impl_->n_prefetch=impl_->n_tickets=0;
++            }
++        }
++        if(n_claimed>0) {
++            bool ok=true;
++            for(size_t i=0;i<n_claimed;++i)ok=impl_->reader.collect(claimed[i],err)&&ok;
++            if(!ok)return false;
++            std::memcpy(out,impl_->prefetch_raw,n*72);
++        } else {
++            wait_prefetches();
++            if(!impl_->reader.collect(impl_->reader.issue(rows,n,out),err))return false;
++        }
++    }
++    impl_->bytes_read+=(uint64_t)n*72;
++    return true;
++}
++
++
++bool PleTable::gather_compact_iq4_rows(const uint32_t* rows,size_t n_tokens,uint8_t* out,
++                                       std::string& err,std::atomic<uint64_t>* completed) {
++    if(!compact_iq4_ready()||!rows||!out||!n_tokens||n_tokens>65536) {
++        err="PLE compact prompt: unsupported layout or row count";return false;
++    }
++    const size_t n=n_tokens*PLE_N_HEADS;
++    if(impl_->mode==PleIo::Direct) {
++        const auto ticket=impl_->reader.issue(rows,n,out);
++        if(!impl_->reader.collect(ticket,err,completed))return false;
++    } else {
++        if(!impl_->data){err="PLE compact prompt: no mapped table";return false;}
++        constexpr size_t step=256;
++        for(size_t a=0;a<n;a+=step) {
++            const size_t end=std::min(n,a+step);
++            if(!impl_->locked && impl_->ram.data()==nullptr)
++                basalt::ngram::prefetch_mapped_rows(impl_->data,impl_->n_rows,72,rows+a,end-a);
++            for(size_t i=a;i<end;++i) {
++                uint8_t* dst=out+i*72;
++                if(rows[i]<impl_->n_rows)std::memcpy(dst,impl_->data+(size_t)rows[i]*72,72);
++                else for(int b=0;b<4;++b) {
++                    dst[b*18]=dst[b*18+1]=0;
++                    std::memset(dst+b*18+2,0x88,16);
++                }
++            }
++        }
++    }
++    impl_->bytes_read+=(uint64_t)n*72;
++    return true;
+ }
+ 
+ void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_delay_us(us); }
+diff --git a/src/ngram/ple_reader.cpp b/src/ngram/ple_reader.cpp
+--- a/src/ngram/ple_reader.cpp
++++ b/src/ngram/ple_reader.cpp
+@@ -674,15 +674,21 @@
+     return it == m.tickets.end() || it->second.pending == 0 || !m.error.empty();
+ }
+ 
+-bool PleReader::collect(Ticket t, std::string& err) {
++bool PleReader::collect(Ticket t, std::string& err, std::atomic<uint64_t>* completed) {
+     Impl& m = *impl_;
+     const double start = now_us();
+     std::unique_lock<std::mutex> lk(m.mu);
+     auto it = m.tickets.find(t.id);
+     if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
++    uint32_t pending = it->second.pending;
+     const auto done = [&] {
+         const auto current = m.tickets.find(t.id);
+-        return current == m.tickets.end() || current->second.pending == 0;
++        if (current == m.tickets.end()) return true;
++        const uint32_t remaining = current->second.pending;
++        if (completed && m.error.empty() && remaining < pending)
++            completed->fetch_add(pending - remaining, std::memory_order_relaxed);
++        pending = remaining;
++        return remaining == 0;
+     };
+     // Spin before sleeping: a decode ticket completes within a few page reads, and a thread woken from the
+     // condition variable resumes late and often on another core. The lock is only taken when the worker signals.
+diff --git a/src/spec/draft_policy.cpp b/src/spec/draft_policy.cpp
+--- a/src/spec/draft_policy.cpp
++++ b/src/spec/draft_policy.cpp
+@@ -222,7 +222,61 @@
+     return best_t == j + 1 && unmeasured(j + 2) && joint >= kProbeChance;
+ }
+ 
++
++int DraftPolicy::dynamic_window(const float* chance,int n,int cap) {
++    // Device-staging on A3B allows at most 8 rows including the anchor.
++    const int most=std::max(1,std::min({n+1,cap,max_t_,8}));
++    if(!chance||most<=1)return 1;
++    auto rate=[&](int t) {
++        double e=1.,all=1.;
++        for(int i=0;i<t-1;++i) {
++            if(!std::isfinite(chance[i])||chance[i]<0.f||chance[i]>1.f)return -1.;
++            double q=chance_rate(chance[i]);
++            // Acceptance EMA is a weak prior, not a replacement for the
++            // calibrated per-confidence bins. No extra context penalty:
++            // cost_ms already follows the active context and expert tier.
++            if(dyn_observations_>=3)q=.75*q+.25*dyn_alpha_;
++            all*=q;e+=all;
++        }
++        const double cost=cost_ms(t);
++        return std::isfinite(cost)&&cost>0?e/cost:-1.;
++    };
++    int best=1;double best_rate=rate(1);
++    // Reference k in {2,3,4,6,8}; add 0/1 for low acceptance and include
++    // the actual cap (spec=6, or a temporarily shorter proposal).
++    for(int t=2;t<=most;++t) {
++        if(t!=most && t!=2 && t!=3 && t!=4 && t!=5 && t!=7)continue;
++        const double sc=rate(t);
++        if(sc>best_rate){best=t;best_rate=sc;}
++    }
++    if(dyn_t_==0){dyn_t_=best;dyn_dwell_=0;return best;}
++    const int current=std::min(dyn_t_,most);
++    const double cur_rate=rate(current);
++    if(cur_rate<=0. || (dyn_dwell_>=3 && best_rate>cur_rate*1.025)) {
++        dyn_t_=best;dyn_dwell_=0;
++        return best;
++    }
++    // A one-row policy must periodically test a promising draft to
++    // recover when the workload changes. The raw confidence cap still wins.
++    if(dyn_t_==1 && most>=2 && dyn_dwell_>=8 &&
++       std::isfinite(chance[0]) && chance[0]>=.70f && chance[0]<=1.f) {
++        dyn_dwell_=0;return 2;
++    }
++    // A short confidence-limited proposal is not evidence that the preferred
++    // width should be forgotten. Return a bounded window without resetting it.
++    return current;
++}
++
+ void DraftPolicy::observe_window(const float* chance, int t, int accepted, double round_ms) {
++    if(chance && t>1 && accepted>=0 && accepted<t) {
++        const int trials=std::min(t-1,accepted+1);
++        const double a=(double)accepted/trials;
++        const double w=dyn_observations_<5?.35:.15;
++        dyn_alpha_=std::clamp((1.-w)*dyn_alpha_+w*a,.05,.99);
++        ++dyn_observations_;
++
++    }
++    if(dyn_dwell_<8)++dyn_dwell_;
+     observe_chances(chance, t, accepted);
+     observe(false, t, accepted, 0, round_ms);
+ }

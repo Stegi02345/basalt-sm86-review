@@ -1,0 +1,1705 @@
+diff --git a/include/basalt/kernels/dense_ops.hpp b/include/basalt/kernels/dense_ops.hpp
+--- a/include/basalt/kernels/dense_ops.hpp
++++ b/include/basalt/kernels/dense_ops.hpp
+@@ -145,6 +145,7 @@
+     const int32_t* col_of = nullptr;
+     const uint16_t* pred_all = nullptr;
+     const uint16_t* succ_all = nullptr;
++    bool q4 = false;  // GGML Q4_0 blocks, including the mapped host rows
+ };
+ /// A block drafter's candidate path (DFlash 2's selector): for positions 0 .. n-1 in turn, among the row's candidates
+ /// (rows of row_logprobs output, `top` each: ids and log probabilities) scored
+diff --git a/include/basalt/kernels/window_gemm.hpp b/include/basalt/kernels/window_gemm.hpp
+--- a/include/basalt/kernels/window_gemm.hpp
++++ b/include/basalt/kernels/window_gemm.hpp
+@@ -25,10 +25,13 @@
+     Bf16,    // [rows][K]
+     Q8,      // Q8_0 in planes: int8 codes [rows][K], then fp16 scales [rows][K / 32] (q8_planes); a code times its scale
+              // rounds to bf16
++    Q4,      // ggml Q4_0 nibble plane [rows][K/2], then fp16 scale plane [rows][K/32]
+ };
+ 
+ /// Q8_0 blocks (rows x K, ggml's 34-byte blocks) into Q8 planes, the same bytes, `planes` distinct from `blocks`.
+ void q8_planes(const void* blocks, int64_t rows, int64_t K, void* planes, void* stream);
++/// GGML Q4_0 blocks (18 bytes per 32 values), preserving low/high-half nibbles.
++void q4_planes(const void* blocks, int64_t rows, int64_t K, void* planes, void* stream);
+ 
+ /// Bytes of a window's activations for K values per row: [16][K] bf16.
+ std::size_t act_bytes(int64_t K);
+diff --git a/include/basalt/models/qwen4exp/decode/layer.hpp b/include/basalt/models/qwen4exp/decode/layer.hpp
+--- a/include/basalt/models/qwen4exp/decode/layer.hpp
++++ b/include/basalt/models/qwen4exp/decode/layer.hpp
+@@ -29,6 +29,7 @@
+ // `ssm_out` are K-quants (Q8_K), while `ssm_alpha` and `ssm_beta` are BF16 (bf16).  Using one activation format for
+ // all five would be a percent-level error on the three that matter (`s_gemv_q8k_parity`, `bf16_gemv_parity`).
+ #pragma once
++#include "basalt/models/qwen4exp/kernels/qsa_ward_sm86.hpp"
+ 
+ #include "basalt/models/qwen4exp/decode/layout.hpp"
+ #include "basalt/core/weights.hpp"
+@@ -252,6 +253,7 @@
+     float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2) rows of idx_dim, `idx_pooled_stride` floats apart
+     int64_t idx_pooled_stride = 0;   ///< idx_dim: the state's own rows; layers x idx_dim: a session's layers interleaved
+     int32_t* idx_block_pos = nullptr;
++    basalt::kernels::Sm86WardState ward; // derived, never serialized
+ 
+     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
+     bool owns_rope = false;          ///< built the table above (not borrowed with share_rope): it releases it
+diff --git a/include/basalt/models/qwen4exp/decode/mtp.hpp b/include/basalt/models/qwen4exp/decode/mtp.hpp
+--- a/include/basalt/models/qwen4exp/decode/mtp.hpp
++++ b/include/basalt/models/qwen4exp/decode/mtp.hpp
+@@ -49,12 +49,13 @@
+ 
+ /// The drafter's files: the `mtp/...` sections of a .basalt.
+ struct MtpFiles {
+-    FileRange dense, index, experts, draft_vocab;   ///< dense, dense.index, experts, draft_vocab (optional)
++    FileRange dense, index, experts, draft_vocab, expert_layout;   ///< dense, dense.index, experts, draft_vocab (optional)
+     static MtpFiles from(const ModelSources& s) {
+         MtpFiles f;
+         f.dense = s.mtp_dense;
+         f.index = s.mtp_dense_index;
+         f.experts = s.mtp_experts;
++        f.expert_layout = s.mtp_experts_layout;
+         f.draft_vocab = s.mtp_draft_vocab;
+         return f;
+     }
+@@ -84,6 +85,8 @@
+     /// The draft layer's geometry: the model's widths with the drafter's own expert count (the experts section's blobs; a pruned
+     /// target keeps the canonical drafter).
+     static ModelGeometry draft_geometry(const MtpFiles& files, const ModelGeometry& g);
++    static bool expert_storage(const MtpFiles& files, const ModelGeometry& g, int64_t& count, uint64_t& blob, int& type,
++                               std::string& err);
+     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
+     void set_prompt_len(int64_t n) { prompt_len_ = n; }
+     /// A new request: the draft head's extra rows are cleared, and the tokens of the prompt that the
+@@ -374,6 +377,8 @@
+     uint8_t* dense_ = nullptr;
+     uint64_t dense_bytes_ = 0;
+     uint8_t* experts_ = nullptr;
++    uint64_t expert_blob_bytes_ = 0;
++    int native_expert_type_ = -1;
+     void* state_arena_ = nullptr;
+     QsaState st_;
+     void* arena_ = nullptr;
+diff --git a/include/basalt/models/qwen4exp/kernels/dense_tc.hpp b/include/basalt/models/qwen4exp/kernels/dense_tc.hpp
+--- a/include/basalt/models/qwen4exp/kernels/dense_tc.hpp
++++ b/include/basalt/models/qwen4exp/kernels/dense_tc.hpp
+@@ -14,7 +14,7 @@
+ // it sits.
+ //
+ // Weights are the GGUF row-major blocks; x_q8_1 holds ncols (1..8) columns of n_in / 32 q8_1 blocks.  n_in must be a
+-// multiple of 512, x_q8_1 16-byte aligned.  Needs thread-block clusters.
++// multiple of 512, x_q8_1 16-byte aligned. SM86 uses a chunk-staged INT8 MMA kernel; SM90+ uses bulk staging.
+ #pragma once
+ 
+ #include <cstddef>
+@@ -33,7 +33,7 @@
+ /// one of them, as the mid chain's output projection does, has these bits only where dense_tc takes that one): one, a
+ /// block per 16-row tile; tile, whole tiles two at a time in shared memory; split2 / split1, 512-value chunks over two
+ /// warp groups or one; none, dense_tc does not take the shape.
+-enum class DenseTcLayout { none, one, tile, split2, split1 };
++enum class DenseTcLayout { none, one, tile, split2, split1, sm86_chunk };
+ DenseTcLayout dense_tc_layout(int ggml_type, int n_in, int n_out, const void* weights) noexcept;
+ 
+ /// Two projections of one input in one launch (whole 16-row tiles, the first matrix's then the second's; types as
+diff --git a/include/basalt/models/qwen4exp/kernels/fused_gr.hpp b/include/basalt/models/qwen4exp/kernels/fused_gr.hpp
+--- a/include/basalt/models/qwen4exp/kernels/fused_gr.hpp
++++ b/include/basalt/models/qwen4exp/kernels/fused_gr.hpp
+@@ -56,6 +56,7 @@
+ /// Up to kHc8MaxT tokens in one call: tiles of 8 tokens side by side.
+ constexpr int kHc8MaxT = 64;
+ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t hc, void* stream);
++bool hc8_gr_read_multi_q8(const FusedGrArgs* a,int n_tok,int64_t n_embd,int64_t hc,void* xq,void* stream);
+ /// The multi read's variants, all computing every output with the plain read's operations in its order, so bitwise
+ /// the plain read's and the single-token read's: plain (the norm one block per token, the down projection on 41 blocks), split (the norm
+ /// one block per token and stream, then the plain down projection) and staged (split's norm, and the down
+diff --git a/include/basalt/models/qwen4exp/kernels/q6k_head.hpp b/include/basalt/models/qwen4exp/kernels/q6k_head.hpp
+--- a/include/basalt/models/qwen4exp/kernels/q6k_head.hpp
++++ b/include/basalt/models/qwen4exp/kernels/q6k_head.hpp
+@@ -11,6 +11,7 @@
+ 
+ namespace basalt::kernels {
+ 
++// SM86: opt-in 2048-wide MMVQ only; top1/proxy retain their 2560 shape.
+ bool q6k_head_supported(int n_in, int ncols);
+ /// y[j * n_out + r] = row r of `weights` (Q6_K, n_in / 256 blocks per row) . column j of `x_q8_1`
+ void q6k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+diff --git a/src/kernels/cuda/native_bf16.cu b/src/kernels/cuda/native_bf16.cu
+--- a/src/kernels/cuda/native_bf16.cu
++++ b/src/kernels/cuda/native_bf16.cu
+@@ -3,6 +3,8 @@
+ #include "basalt/kernels/pdl.hpp"
+ 
+ #include <cuda_runtime.h>
++#include <cstdlib>
++#include <atomic>
+ #include <limits>
+ #include <stdexcept>
+ #include <string>
+@@ -66,7 +68,7 @@
+     return a[0];
+ }
+ 
+-template <int BLOCK_SIZE>
++template <int BLOCK_SIZE, int FIXED_N=0>
+ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
+                                     float* __restrict__ y, int n_in) {
+     pdl_wait();
+@@ -80,7 +82,8 @@
+         __syncthreads();
+     }
+     float acc = 0.0f;
+-    for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
++#pragma unroll
++    for (int pair = t; pair < (FIXED_N ? FIXED_N : n_in) / 2; pair += BLOCK_SIZE) {
+         const uint32_t weight = weights2[pair];
+         const float2 input = inputs2[pair];
+         // Match the two ordered multiply-adds in ggml_cuda_mad, not a pair sum followed by one add.
+@@ -101,7 +104,7 @@
+ // (blockIdx.x: rows R x ..): each weight row is read once per tile and each activation row once per block, and every
+ // (row, token) keeps its own accumulator with exactly the single-row kernel's order (pairs, two ordered FMAs, the same
+ // warp and block reductions), so each output is bit-identical to a bf16_f32_mmvf_kernel launch of its own.
+-template <int BLOCK_SIZE, int NT, int R>
++template <int BLOCK_SIZE, int NT, int R, int FIXED_N=0>
+ __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+                                           float* __restrict__ y, int64_t ldy, int n_in, int n_tok, int n_out) {
+     pdl_wait();
+@@ -124,7 +127,8 @@
+     for (int r = 0; r < R; ++r)
+ #pragma unroll
+         for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
+-    for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
++#pragma unroll
++    for (int pair = t; pair < (FIXED_N ? FIXED_N : n_in) / 2; pair += BLOCK_SIZE) {
+         float2 in[NT];
+ #pragma unroll
+         for (int k = 0; k < NT; ++k)
+@@ -331,17 +335,78 @@
+     }
+ }
+ 
++
++#if BASALT_CUDA_CC == 86
++// A3B QSA: K, V, index-key and index-query are four BF16 matrices of the
++// same FP32 input. Four output rows per CTA, one activation read per pair
++// for all four rows. No changes to the MMVF arithmetic or fast-math flags.
++struct QsaQuad {
++    const uint16_t* w[4];
++    float* y[4];
++    int rows[4];
++};
++template<int NT>
++__global__ void bf16_qsa_quad_sm86_kernel(const float* __restrict__ x,QsaQuad m,int n_tok) {
++    constexpr int R=4, P=R*NT, N=2048;
++    const int t=threadIdx.x;
++    int row0=blockIdx.x*R, mat=0;
++#pragma unroll
++    for(int j=0;j<3;++j) {
++        if(row0>=m.rows[mat] && mat<3) {row0-=m.rows[mat];++mat;}
++    }
++    // The host checks all matrix heights are multiples of R.
++    const uint32_t* wr=reinterpret_cast<const uint32_t*>(m.w[mat]+(size_t)row0*N);
++    __shared__ float partials[P][32];
++    if(t<32)
++#pragma unroll
++        for(int i=0;i<P;++i) partials[i][t]=0.f;
++    __syncthreads();
++    float acc[R][NT]={};
++    for(int pair=t;pair<N/2;pair+=256) {
++        float2 in[NT];
++#pragma unroll
++        for(int k=0;k<NT;++k)
++            in[k]=k<n_tok?reinterpret_cast<const float2*>(x+(size_t)k*N)[pair]:make_float2(0.f,0.f);
++#pragma unroll
++        for(int r=0;r<R;++r) {
++            const uint32_t w=wr[(size_t)r*(N/2)+pair];
++            const float a=f32_from_bf16((uint16_t)w),b=f32_from_bf16((uint16_t)(w>>16));
++#pragma unroll
++            for(int k=0;k<NT;++k) {
++                acc[r][k]=__fmaf_rn(a,in[k].x,acc[r][k]);
++                acc[r][k]=__fmaf_rn(b,in[k].y,acc[r][k]);
++            }
++        }
++    }
++    float* flat=&acc[0][0];
++    float sum=mmvf_warp_scatter<P>(*reinterpret_cast<float(*)[P]>(flat));
++    if((t&31)<P) partials[t&31][t/32]=sum;
++    __syncthreads();
++    if(t<32) {
++        float p[P];
++#pragma unroll
++        for(int i=0;i<P;++i) p[i]=partials[i][t];
++        sum=mmvf_warp_scatter<P>(p);
++        if(t<P) {
++            const int r=t/NT,k=t%NT;
++            if(k<n_tok) m.y[mat][(size_t)k*m.rows[mat]+row0+r]=sum;
++        }
++    }
++}
++#endif
++
+ int sm_count() {
+-    static int sms[64] = {};
+-    int dev = 0;
+-    cudaGetDevice(&dev);
+-    if (dev < 0 || dev >= 64) return 1;
+-    if (sms[dev] == 0) {
+-        int v = 0;
+-        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
+-        sms[dev] = v > 0 ? v : 1;
+-    }
+-    return sms[dev];
++    static std::atomic<int> sms[64]{};
++    int dev=0;
++    if(cudaGetDevice(&dev)!=cudaSuccess || dev<0 || dev>=64)return 1;
++    int count=sms[dev].load(std::memory_order_relaxed);
++    if(count==0) {
++        int v=0;
++        if(cudaDeviceGetAttribute(&v,cudaDevAttrMultiProcessorCount,dev)!=cudaSuccess)return 1;
++        count=v>0?v:1;
++        sms[dev].store(count,std::memory_order_relaxed);
++    }
++    return count;
+ }
+ 
+ }  // namespace
+@@ -371,6 +436,18 @@
+         return;
+     }
+     const dim3 grid((unsigned) ((n_out + rows - 1) / rows), tiles);
++#if BASALT_CUDA_CC == 86
++    const char* small=std::getenv("BASALT_SM86_SMALL_UNR");
++    if(small && (std::atoi(small)&1) && n_in==2048 && mmvf_block_size(n_in)==256 && tiles==1) {
++        if(n_tok<=4)
++            launch_pdl(bf16_f32_mmvf_multi_kernel<256,4,1,2048>,grid,dim3(256),0,st,x,ldx,w,y,ldy,(int)n_in,n_tok,(int)n_out);
++        else
++            launch_pdl(bf16_f32_mmvf_multi_kernel<256,8,1,2048>,grid,dim3(256),0,st,x,ldx,w,y,ldy,(int)n_in,n_tok,(int)n_out);
++        const cudaError_t ec=cudaGetLastError();
++        if(ec!=cudaSuccess)throw std::runtime_error(std::string("BF16 A3B unrolled: ")+cudaGetErrorString(ec));
++        return;
++    }
++#endif
+ #define MMVF_M(N) case N: \
+     if (tiles >= 4) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, 4>, grid, dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, \
+                                n_tok, (int) n_out); \
+@@ -402,6 +479,15 @@
+         (reinterpret_cast<uintptr_t>(y) & 3u) != 0)
+         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
+     const cudaStream_t st = (cudaStream_t) stream;
++#if BASALT_CUDA_CC == 86
++    const char* small=std::getenv("BASALT_SM86_SMALL_UNR");
++    if(small && (std::atoi(small)&1) && n_in==2048 && mmvf_block_size(n_in)==256) {
++        launch_pdl(bf16_f32_mmvf_kernel<256,2048>,dim3((unsigned)n_out),dim3(256),0,st,x,w,y,(int)n_in);
++        const cudaError_t ec=cudaGetLastError();
++        if(ec!=cudaSuccess)throw std::runtime_error(std::string("BF16 A3B unrolled: ")+cudaGetErrorString(ec));
++        return;
++    }
++#endif
+ #define MMVF_CASE(N) case N: \
+     launch_pdl(bf16_f32_mmvf_kernel<N>, dim3((unsigned) n_out), dim3(N), 0, st, x, w, y, (int) n_in); break
+     switch (mmvf_block_size(n_in)) {
+@@ -472,4 +558,34 @@
+         throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_pair launch: ") + cudaGetErrorString(result));
+ }
+ 
++
++// Internal SM86 entry point; all host arrays are copied into kernel arguments.
++// Fixed input stride 2048, outputs tightly packed, exactly 1..8 tokens.
++void bf16_qsa_quad_sm86(const float* x,const uint16_t* const* w,float* const* y,
++                        const int* rows,int n_tok,void* stream) {
++#if BASALT_CUDA_CC == 86
++    if(!x || !w || !y || !rows || !stream || n_tok<1 || n_tok>8 ||
++       (reinterpret_cast<uintptr_t>(x)&7u) || mmvf_block_size(2048)!=256)
++        throw std::invalid_argument("QSA quad: invalid SM86 input");
++    QsaQuad m{};
++    int total=0;
++    for(int j=0;j<4;++j) {
++        if(!w[j] || !y[j] || rows[j]<4 || rows[j]>8192 || rows[j]%4 ||
++           (reinterpret_cast<uintptr_t>(w[j])&3u) || (reinterpret_cast<uintptr_t>(y[j])&3u))
++            throw std::invalid_argument("QSA quad: invalid matrix/output");
++        m.w[j]=w[j];m.y[j]=y[j];m.rows[j]=rows[j];total+=rows[j];
++    }
++    const dim3 grid(total/4),block(256);
++    auto st=(cudaStream_t)stream;
++    if(n_tok==1) bf16_qsa_quad_sm86_kernel<1><<<grid,block,0,st>>>(x,m,n_tok);
++    else if(n_tok<=4) bf16_qsa_quad_sm86_kernel<4><<<grid,block,0,st>>>(x,m,n_tok);
++    else bf16_qsa_quad_sm86_kernel<8><<<grid,block,0,st>>>(x,m,n_tok);
++    const auto ec=cudaGetLastError();
++    if(ec!=cudaSuccess) throw std::runtime_error(std::string("QSA quad launch: ")+cudaGetErrorString(ec));
++#else
++    (void)x;(void)w;(void)y;(void)rows;(void)n_tok;(void)stream;
++    throw std::invalid_argument("QSA quad: SM86 only");
++#endif
++}
++
+ }  // namespace basalt::kernels
+diff --git a/src/kernels/cuda/native_mmvq.cu b/src/kernels/cuda/native_mmvq.cu
+--- a/src/kernels/cuda/native_mmvq.cu
++++ b/src/kernels/cuda/native_mmvq.cu
+@@ -1057,24 +1057,26 @@
+     int row0[3], n_out[3];    // its first row in the matrix and its rows
+     const Q81Block* x[3];
+     float* y[3];
++    const void* separate_w[3]; // optional independent matrix bases
+ };
+ struct SegPick {
+     int bx, row0, n_out;
+     const Q81Block* x;
+     float* y;
++    const void* separate_w;
+ };
+ __device__ __forceinline__ SegPick seg_pick(const SegArgs& a, int b) {
+     const int i = b < a.end[0] ? 0 : b < a.end[1] ? 1 : 2;
+     return {b - (i == 0 ? 0 : i == 1 ? a.end[0] : a.end[1]), i == 0 ? a.row0[0] : i == 1 ? a.row0[1] : a.row0[2],
+             i == 0 ? a.n_out[0] : i == 1 ? a.n_out[1] : a.n_out[2], i == 0 ? a.x[0] : i == 1 ? a.x[1] : a.x[2],
+-            i == 0 ? a.y[0] : i == 1 ? a.y[1] : a.y[2]};
++            i == 0 ? a.y[0] : i == 1 ? a.y[1] : a.y[2], a.separate_w[i]};
+ }
+ 
+ template<int NCOLS>
+ __launch_bounds__(WARPS * WARP, NCOLS > 1 ? 8 : 1)
+ __global__ void native_small_q80_seg_kernel(const Q80Block* __restrict__ w, SegArgs a, int n_in) {
+     const SegPick p = seg_pick(a, int(blockIdx.x));
+-    small_q80_body<false, false, NCOLS>(w + std::size_t(p.row0) * (n_in / 32), p.x, p.y, n_in, p.n_out, p.bx);
++    small_q80_body<false, false, NCOLS>(p.separate_w ? static_cast<const Q80Block*>(p.separate_w) : w + std::size_t(p.row0) * (n_in / 32), p.x, p.y, n_in, p.n_out, p.bx);
+ }
+ 
+ // n_heads block-diagonal products in one launch: head h multiplies its own n_out rows by its own activation row.
+@@ -1380,7 +1382,7 @@
+ __launch_bounds__(WARPS * WARP, 4)   // native_mmvq_multi_kernel's bound at one row a block
+ __global__ void native_mmvq_multi_seg_kernel(const typename F::Block* __restrict__ w, SegArgs a, int n_in) {
+     const SegPick p = seg_pick(a, int(blockIdx.x));
+-    mmvq_multi_body<F, NCOLS, WARPS, 1>(w + std::size_t(p.row0) * (n_in / F::DIV), p.x, p.y, n_in, p.n_out, p.bx);
++    mmvq_multi_body<F, NCOLS, WARPS, 1>(p.separate_w ? static_cast<const typename F::Block*>(p.separate_w) : w + std::size_t(p.row0) * (n_in / F::DIV), p.x, p.y, n_in, p.n_out, p.bx);
+ }
+ 
+ // ---------------------------------------------------------------- Q6_K columns on short rows (exact layout)
+@@ -1515,6 +1517,151 @@
+     }
+ }
+ 
++// Strata bda530469671 B6: reuse activation fragments across two rows; Basalt packed scale ABI.
++template<typename F> struct B6X { static constexpr bool ok = false; };
++template<> struct B6X<Q6KTraits> {
++    static constexpr bool ok = true;
++    struct X { int u[2]; float d8[2]; };
++    struct W { int vl, vh, sc[2]; float d; };
++    __device__ static X xload(const Q81Block* x, int iqs) {
++        X r;
++        const int off = 4 * (iqs / 16) + (iqs % 16) / 8;   // Q6KTraits::load's bq8_offset
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            r.u[i] = reinterpret_cast<const int*>(x[off + 2 * i].qs)[iqs % 8];
++            r.d8[i] = __low2float(x[off + 2 * i].ds);
++        }
++        return r;
++    }
++    __device__ static W wload(const Q6KBlock* __restrict__ w, int iqs) {
++        const Q6KTraits::W t = Q6KTraits::load(w, iqs);
++        W r;
++        r.vl = t.vl;
++        r.vh = t.vh;
++        r.sc[0] = t.scales[0];
++        r.sc[1] = t.scales[4];
++        r.d = t.d;
++        return r;
++    }
++    __device__ static float dot(const W& w, const X& x) {   // q6_q8_dot_impl, the scales already in registers
++        float sumf = 0.0f;
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            const int vil = (w.vl >> (4 * i)) & 0x0f0f0f0f;
++            const int vih = ((w.vh >> (4 * i)) << 4) & 0x30303030;
++            const int vi = __vsubss4(vil | vih, 0x20202020);
++            sumf += x.d8[i] * (DP4A(vi, x.u[i], 0) * w.sc[i]);
++        }
++        return w.d * sumf;
++    }
++};
++template<typename T, int KIND> struct B6XK {   // Q4_K (KIND 4) and Q5_K (KIND 5): the same activation fragment
++    static constexpr bool ok = true;
++    struct X { int u[4]; float d8[2]; };
++    using W = typename T::W;
++    __device__ static X xload(const Q81Block* bq8, int iqs) {
++        X r;
++        const int off = 2 * ((iqs / 2) / 4);   // the traits' bq8_offset
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            const Q81Block* bq8i = bq8 + off + i;
++            r.d8[i] = __low2float(bq8i->ds);
++            const int* q8 = reinterpret_cast<const int*>(bq8i->qs) + ((iqs / 2) % 4);
++            r.u[2 * i] = q8[0];
++            r.u[2 * i + 1] = q8[4];
++        }
++        return r;
++    }
++    __device__ static W wload(const typename T::Block* __restrict__ w, int iqs) { return T::load(w, iqs); }
++    __device__ static float dot(const W& w, const X& x) {
++        const uint32_t scm = pack_scale_min(w.aux);
++        if constexpr (KIND == 4) return q4_q8_dot_impl(w.v, x.u, scm, w.dm, x.d8);
++        else return q5_q8_dot_impl(w.vl, w.vh, x.u, scm, w.dm, x.d8);
++    }
++};
++template<> struct B6X<Q4KTraits> : B6XK<Q4KTraits, 4> {};
++template<> struct B6X<Q5KTraits> : B6XK<Q5KTraits, 5> {};
++template<> struct B6X<IQ4XSTraits> {
++    static constexpr bool ok = true;
++    struct X { int u0[4], u1[4]; float dx; };
++    using W = IQ4XSTraits::W;
++    __device__ static X xload(const Q81Block* x, int iqs) {
++        X r;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            r.u0[j] = reinterpret_cast<const int*>(x[iqs / 4].qs)[j];
++            r.u1[j] = reinterpret_cast<const int*>(x[iqs / 4].qs)[j + 4];
++        }
++        r.dx = __low2float(x[iqs / 4].ds);
++        return r;
++    }
++    __device__ static W wload(const IQ4XSBlock* __restrict__ w, int iqs) { return IQ4XSTraits::load(w, iqs); }
++    __device__ static float dot(const W& w, const X& x) {   // IQ4XSTraits::apply
++        int sumi = 0;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            sumi = DP4A(w.v[j].x, x.u0[j], sumi);
++            sumi = DP4A(w.v[j].y, x.u1[j], sumi);
++        }
++        sumi *= w.ls - 32;
++        const float d = w.dw * x.dx;
++        return d * sumi;
++    }
++};
++template<typename F, int NCOLS, int ROWS>
++__device__ __forceinline__ void b6_mmvq_rows_impl(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
++                                                    float* __restrict__ y, int n_in, int n_out) {
++    using XB = B6X<F>;
++    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
++    const int row0 = ROWS * int(blockIdx.x);
++    const int blocks_per_row = n_in / F::DIV;
++    const int x_stride = n_in / Q8K;
++    const int kqs = F::kqs(tid);
++    float tmp[NCOLS][ROWS] = {};
++    for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += F::BPI) {
++        const int kby = kbx * F::KBY;
++        typename XB::X xv[NCOLS];
++#pragma unroll
++        for (int j = 0; j < NCOLS; ++j) xv[j] = XB::xload(x + std::size_t(j) * x_stride + kby, kqs);
++#pragma unroll
++        for (int i = 0; i < ROWS; ++i) {
++            if (row0 + i < n_out) {
++                const typename XB::W wv = XB::wload(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
++#pragma unroll
++                for (int j = 0; j < NCOLS; ++j) tmp[j][i] += XB::dot(wv, xv[j]);
++            }
++        }
++    }
++    __shared__ float partial[WARPS - 1][NCOLS][ROWS][WARP];
++    if (threadIdx.y > 0) {
++#pragma unroll
++        for (int j = 0; j < NCOLS; ++j)
++#pragma unroll
++            for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][j][i][threadIdx.x] = tmp[j][i];
++    }
++    __syncthreads();
++    if (threadIdx.y > 0) return;
++#pragma unroll
++    for (int j = 0; j < NCOLS; ++j) {
++#pragma unroll
++        for (int i = 0; i < ROWS; ++i) {
++#pragma unroll
++            for (int l = 0; l < WARPS - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
++            tmp[j][i] = warp_sum(tmp[j][i]);
++            if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
++        }
++    }
++}
++
++template<typename F, int NCOLS, int ROWS>
++__launch_bounds__(WARPS * WARP, 1)
++__global__ void b6_mmvq_rows_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
++                                    float* __restrict__ y, int n_in, int n_out) {
++    pdl_wait();
++    b6_mmvq_rows_impl<F, NCOLS, ROWS>(w, x, y, n_in, n_out);
++}
++
++
+ bool launch_q80_mma(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, cudaStream_t s);
+ 
+ template<typename F, int NCOLS>
+@@ -1531,6 +1678,15 @@
+         if (launch_q6_k_staged<NCOLS>(weights, x_q8_1, y, n_in, n_out, s)) return;
+     }
+     const dim3 threads(WARP, WARPS);
++#if BASALT_CUDA_CC == 86
++    if constexpr(B6X<F>::ok) {
++        const char* b6=std::getenv("BASALT_SM86_B6_MMVQ_ROWS");
++        if(b6 && b6[0]=='1' && b6[1]=='\0') {
++            launch_pdl(b6_mmvq_rows_kernel<F,NCOLS,2>,dim3(unsigned((n_out+1)/2)),threads,0,s,w,x,y,n_in,n_out);
++            return;
++        }
++    }
++#endif
+     // Q8_0 at 2-3 columns in the one-row layout: the weights loaded before the wait, as at one column (4+ columns
+     // measured slower: the preloaded words cost occupancy where the activation loads bind)
+     if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>> && NCOLS <= 3) {
+@@ -1543,6 +1699,15 @@
+     if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>> && NCOLS >= 4) {
+         if (n_in / F::DIV >= F::BPI && launch_q80_mma(weights, x_q8_1, y, n_in, n_out, NCOLS, s)) return;
+     }
++#if BASALT_CUDA_CC == 86
++    if constexpr(std::is_same_v<F,SmallTraits<Q80Block,8>>) {
++        const char* one=std::getenv("BASALT_SM86_Q80_ROWS1");
++        if(one && one[0]=='1' && one[1]=='\0' && n_out>=2048 && n_in/F::DIV>=F::BPI) {
++            launch_pdl(native_mmvq_multi_kernel<F,NCOLS,WARPS,1>,dim3(unsigned(n_out)),threads,0,s,w,x,y,n_in,n_out);
++            return;
++        }
++    }
++#endif
+     if (n_in / F::DIV < F::BPI) {
+         constexpr int ROWS = 2;
+         const unsigned blocks = unsigned((std::size_t(n_out) + ROWS - 1) / ROWS);
+@@ -2016,7 +2181,7 @@
+ __global__ void __launch_bounds__(256) native_q80_mma_seg_kernel(const Q80Block* __restrict__ w, SegArgs a, int n_in,
+                                                                  int ncols) {
+     const SegPick p = seg_pick(a, int(blockIdx.x));
+-    q80_mma_body(w + std::size_t(p.row0) * (n_in / 32), p.x, p.y, n_in, p.n_out, ncols, p.bx);
++    q80_mma_body(p.separate_w ? static_cast<const Q80Block*>(p.separate_w) : w + std::size_t(p.row0) * (n_in / 32), p.x, p.y, n_in, p.n_out, ncols, p.bx);
+ }
+ 
+ bool launch_q80_mma(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
+@@ -2508,6 +2673,71 @@
+     launch_check();
+ }
+ 
++
++void sm86_shared_q80_pair(const void* wg,const void* wu,const void* x,float* yg,float* yu,int ncols,void* stream) {
++    constexpr int n_in=2048;
++    const void* weights=wg;
++    Q80Segments seg{};
++    seg.n=2;seg.n_out[0]=seg.n_out[1]=512;
++    seg.x[0]=seg.x[1]=x;seg.y[0]=yg;seg.y[1]=yu;
++    const void* ws[2]={wg,wu};
++    validate_pointer(wu);
++    if (seg.n < 1 || seg.n > 3) throw std::invalid_argument("native_q8_0_mmvq_segments takes 1 to 3 segments");
++    validate_shape(n_in, ncols, 32);
++    validate_pointer(weights);
++    validate_stream(stream);
++    const auto* w = static_cast<const Q80Block*>(weights);
++    const auto s = static_cast<cudaStream_t>(stream);
++    const std::size_t row_bytes = std::size_t(n_in / 32) * sizeof(Q80Block);
++    const auto separate = [&] {
++        for (int i = 0; i < seg.n; ++i)
++            native_q8_0_mmvq(ws[i], seg.x[i], seg.y[i], n_in,
++                             seg.n_out[i], ncols, stream);
++    };
++    // the kernel each segment's own call takes (small_mmvq / launch_multi_n): one launch only where they all take the
++    // one-row layout of the same kernel
++    constexpr int BPI = 2 * WARPS * WARP / 8;
++    bool mma = false;
++    for (int i = 0; i < seg.n; ++i) {
++        validate_pointer(seg.x[i]);
++        validate_pointer(seg.y[i]);
++        if (seg.n_out[i] <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
++        const bool m = ncols >= 4 && mmvq_mma_sms() != 0 && ncols >= (seg.n_out[i] >= 65536 ? 4 : 7);
++        if (i == 0) mma = m;
++        else if (m != mma) return separate();
++    }
++    if (n_in / 32 < BPI || (ncols > 1 && !g_multi_exact)) return separate();
++    const int rows_a_block = mma ? 16 : 1;
++    SegArgs a{};
++    int end = 0;
++    for (int i = 0; i < 3; ++i) {
++        const int k = i < seg.n ? i : seg.n - 1;   // past the last segment: an empty copy of it
++        if (i < seg.n) end += (seg.n_out[i] + rows_a_block - 1) / rows_a_block;
++        a.end[i] = end;
++        a.row0[i] = 0; a.separate_w[i]=ws[k];
++        a.n_out[i] = seg.n_out[k];
++        a.x[i] = static_cast<const Q81Block*>(seg.x[k]);
++        a.y[i] = seg.y[k];
++    }
++    const dim3 grid{unsigned(end)}, threads(WARP, WARPS);
++    using F = SmallTraits<Q80Block, 8>;
++    if (mma) {
++        launch_pdl(native_q80_mma_seg_kernel, grid, dim3(256), 0, s, w, a, n_in, ncols);
++    } else {
++        switch (ncols) {
++        case 1: launch_pdl(native_small_q80_seg_kernel<1>, grid, threads, 0, s, w, a, n_in); break;
++        case 2: launch_pdl(native_small_q80_seg_kernel<2>, grid, threads, 0, s, w, a, n_in); break;
++        case 3: launch_pdl(native_small_q80_seg_kernel<3>, grid, threads, 0, s, w, a, n_in); break;
++        case 4: launch_pdl(native_mmvq_multi_seg_kernel<F, 4>, grid, threads, 0, s, w, a, n_in); break;
++        case 5: launch_pdl(native_mmvq_multi_seg_kernel<F, 5>, grid, threads, 0, s, w, a, n_in); break;
++        case 6: launch_pdl(native_mmvq_multi_seg_kernel<F, 6>, grid, threads, 0, s, w, a, n_in); break;
++        case 7: launch_pdl(native_mmvq_multi_seg_kernel<F, 7>, grid, threads, 0, s, w, a, n_in); break;
++        default: launch_pdl(native_mmvq_multi_seg_kernel<F, 8>, grid, threads, 0, s, w, a, n_in); break;
++        }
++    }
++    launch_check();
++}
++
+ // ============================ Q8_0 in planes (aligned codes [rows][n_in], fp16 scales [rows][n_in/32]) ============================
+ 
+ namespace {
+diff --git a/src/kernels/cuda/window_gemm.cu b/src/kernels/cuda/window_gemm.cu
+--- a/src/kernels/cuda/window_gemm.cu
++++ b/src/kernels/cuda/window_gemm.cu
+@@ -268,6 +268,7 @@
+     if (c.fmt == Format::F8) return detail::f8(f8_warps(c), nt);
+     if (c.fmt == Format::Bf16) return detail::bf16(nt);
+     if (c.fmt == Format::Q8) return detail::q8(nt);
++    if (c.fmt == Format::Q4) return detail::q4(nt);
+     return swiglu ? detail::nvfp4_swiglu(nt) : detail::nvfp4(nt);
+ }
+ 
+@@ -347,7 +348,24 @@
+     sc[1] = blk[1];
+ }
+ 
++__global__ void q4_planes_kernel(const uint8_t* src, int64_t rows, int64_t K, uint8_t* dst) {
++    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= rows * (K / 32)) return;
++    const uint8_t* blk = src + i * 18;
++    uint8_t* codes = dst + i * 16;
++    for (int k = 0; k < 16; ++k) codes[k] = blk[2+k];
++    uint8_t* sc = dst + rows * (K / 2) + i * 2;
++    sc[0] = blk[0]; sc[1] = blk[1];
++}
+ }  // namespace
++
++void q4_planes(const void* blocks, int64_t rows, int64_t K, void* planes, void* stream) {
++    if (K <= 0 || K % 32 || rows <= 0) refuse("Q4 planes shape", Call{});
++    const int64_t n = rows * (K / 32);
++    q4_planes_kernel<<<(unsigned)((n+255)/256),256,0,(cudaStream_t)stream>>>(
++        (const uint8_t*)blocks,rows,K,(uint8_t*)planes);
++    check("window gemm: q4 planes");
++}
+ 
+ void q8_planes(const void* blocks, int64_t rows, int64_t K, void* planes, void* stream) {
+     if (K % 32 != 0) refuse("Q8 planes of K not a multiple of 32", Call{});
+diff --git a/src/kernels/cuda/window_gemm_f8.cu b/src/kernels/cuda/window_gemm_f8.cu
+--- a/src/kernels/cuda/window_gemm_f8.cu
++++ b/src/kernels/cuda/window_gemm_f8.cu
+@@ -43,4 +43,11 @@
+     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
+ }
+ 
++const Kernel& q4(int nt) {
++    constexpr int Q = (int) Format::Q4;
++    static const Kernel k1 = make_kernel<Q, RS, 1, CH, ST, 1, MW>(), k2 = make_kernel<Q, RS, 1, CH, ST, 2, MW>(),
++                        k4 = make_kernel<Q, RS, 1, CH, ST, 2, MW, 2>(), k8 = make_kernel<Q, RS, 1, CH, ST, 4, MW, 2>();
++    return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
++}
++
+ }  // namespace basalt::kernels::wgemm::detail
+diff --git a/src/kernels/cuda/window_gemm_kernels.hpp b/src/kernels/cuda/window_gemm_kernels.hpp
+--- a/src/kernels/cuda/window_gemm_kernels.hpp
++++ b/src/kernels/cuda/window_gemm_kernels.hpp
+@@ -11,6 +11,7 @@
+ const Kernel& f8(int kw, int nt);
+ const Kernel& bf16(int nt);
+ const Kernel& q8(int nt);
++const Kernel& q4(int nt);
+ const Kernel& nvfp4(int nt);
+ const Kernel& nvfp4_swiglu(int nt);
+ 
+diff --git a/src/models/qwen4exp/decode/native_head.cpp b/src/models/qwen4exp/decode/native_head.cpp
+--- a/src/models/qwen4exp/decode/native_head.cpp
++++ b/src/models/qwen4exp/decode/native_head.cpp
+@@ -197,6 +197,9 @@
+             basalt::kernels::w8a8_head(i8_, n_in_, n_out_, scratch_, 1, logits, stream);
+         } else if (type_ == 13) {
+             basalt::kernels::native_q5_k_f32(weights_, mixed, scratch_, logits, n_in_, n_out_, 1, stream);
++        } else if (type_==14 && n_in_==2048 && basalt::kernels::q6k_head_supported(n_in_,1)) {
++            basalt::kernels::native_quantize_q8_1(mixed,scratch_,n_in_,1,stream);
++            basalt::kernels::q6k_head_mmvq(weights_,scratch_,logits,n_in_,n_out_,1,stream);
+         } else if (planes_) {
+             basalt::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);
+             basalt::kernels::q80p_mmvq(weights_, scratch_, logits, n_in_, n_out_, 1, stream);
+diff --git a/src/models/qwen4exp/decode/verify/batch_sessions.cpp b/src/models/qwen4exp/decode/verify/batch_sessions.cpp
+--- a/src/models/qwen4exp/decode/verify/batch_sessions.cpp
++++ b/src/models/qwen4exp/decode/verify/batch_sessions.cpp
+@@ -1,3 +1,4 @@
++#include "basalt/core/diag.hpp"
+ #include "basalt/core/device_copy.hpp"
+ #include "common.hpp"
+ #include "expert_plan.hpp"
+@@ -215,6 +216,14 @@
+     }
+     for (int f = 0; f < 2; ++f) stale_commit_[f] = (other || nx.stale_commit[f]) && commit_exec_[f] != nullptr;
+     ss_ = s;
++    // A cached graph set may have been captured at another context reach.
++    if(basalt::core::exp_flag("sm86_qsa_buckets",0)==1) {
++        qsa_bucket_reach_=0;
++        for(int j=1;j<=8;++j) {
++            if(exec_[j])stale_[j]=true;
++            if(exec_nr_[j])stale_nr_[j]=true;
++        }
++    }
+     return true;
+ }
+ 
+diff --git a/src/models/qwen4exp/decode/verify/projection.cpp b/src/models/qwen4exp/decode/verify/projection.cpp
+--- a/src/models/qwen4exp/decode/verify/projection.cpp
++++ b/src/models/qwen4exp/decode/verify/projection.cpp
+@@ -1,4 +1,5 @@
+ #include "common.hpp"
++#include "basalt/core/diag.hpp"
+ #include "basalt/models/qwen4exp/decode/verify.hpp"
+ #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+ #include "basalt/kernels/native_mmvq.hpp"
+@@ -23,7 +24,10 @@
+ // native_mmvq (either one for every window width, so a column's value never depends on T).  A 2048-wide model also
+ // takes the GDN z and the QSA k/v projections on dense_tc: its batch windows run them faster there.
+ void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int n_in, int n_out, int n, void* s) {
+-    const int mask = kernels::dense_tc_mask() | (n_in == 2048 ? 2 | 32 : 0);
++    int mask = kernels::dense_tc_mask() | (n_in == 2048 ? 2 | 32 : 0);
++#if BASALT_CUDA_CC == 86
++    mask &= ~static_cast<int>(basalt::core::exp_flag("sm86_mmvq_mask", 63));  // opt in to new kernels until parity and performance pass
++#endif
+     if ((mask & bit) && kernels::dense_tc_supported(type, n_in, n_out, w) &&
+         kernels::dense_tc_type_on(type))
+         kernels::dense_tc(type, w, xq, y, n_in, n_out, n, s);
+diff --git a/src/models/qwen4exp/decode/verify/record_head.cpp b/src/models/qwen4exp/decode/verify/record_head.cpp
+--- a/src/models/qwen4exp/decode/verify/record_head.cpp
++++ b/src/models/qwen4exp/decode/verify/record_head.cpp
+@@ -84,7 +84,8 @@
+             cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
+         if (v_.head_ != nullptr && v_.head_->loaded()) {
+             try {
+-                if (!head_q8) native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
++                const bool i8_only=v_.head_->i8()!=nullptr && !v_.hs_two_ && v_.hs_rows_<=0;
++                if (!head_q8 && !i8_only) native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
+                 // rows [0, n) of `w` into y (T rows of n); the same kernel and bits as the whole head
+                 auto head_rows = [&](const void* w, float* y, int n, cudaStream_t s) {
+                     const void* x = s == cs ? (const void*) v_.xq_ : v_.hs_xq_;
+@@ -97,7 +98,7 @@
+                     else
+                         native_mmvq(v_.head_->type(), w, x, y, (int) N, n, T, s);
+                 };
+-                if (v_.head_->i8() != nullptr && !v_.hs_two_ && v_.hs_rows_ <= 0) {
++                if (i8_only) {
+                     w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);   // the int8 rows round once, from the floats
+                     w8a8_head(v_.head_->i8(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_, cs);
+                 } else if (v_.hs_two_ && !v_.batch_rec_ && q80p_supported((int) N, T)) {
+diff --git a/src/models/qwen4exp/decode/verify/record_inputs.cpp b/src/models/qwen4exp/decode/verify/record_inputs.cpp
+--- a/src/models/qwen4exp/decode/verify/record_inputs.cpp
++++ b/src/models/qwen4exp/decode/verify/record_inputs.cpp
+@@ -1,3 +1,4 @@
++#include "sm86_ple_compact.hpp"
+ #include "common.hpp"
+ #include "record.hpp"
+ #include "expert_plan.hpp"
+@@ -27,6 +28,9 @@
+             ple_dev_gather(*v_.ple_dev_, v_.tok_, v_.m_pprev_, (int) T, v_.ple_, v_.ple_s_);
+         } else {
+             wait_flag_ge(v_.m_flag_ + 8, 1, v_.ple_s_);
++            if((T>=1 && T<=8 && compact_ple_on(ss.ple.table)))
++                ple_compact_iq4_a3b(reinterpret_cast<const uint8_t*>(v_.m_ple_),T,v_.ple_,v_.ple_s_);
++            else
+             copy_from_mapped(v_.ple_, v_.m_ple_, (int64_t) T * N, v_.ple_s_);
+         }
+         bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.key_bf16, v_.ple_key_, HC * N, N, HC * N, T, v_.ple_s_);
+diff --git a/src/models/qwen4exp/decode/verify/sm86_more.hpp b/src/models/qwen4exp/decode/verify/sm86_more.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/models/qwen4exp/decode/verify/sm86_more.hpp
+@@ -0,0 +1,28 @@
++// SM86 native-IQ adaptation of Strata 0.1.79 MoRE (04bc7e159).
++#pragma once
++#include <cstdint>
++namespace basalt::kernels {
++constexpr int kMoreSlots=4, kMoreExperts=256, kMoreTokens=8, kMoreLastLayer=24;
++struct alignas(16) Sm86MoreMeta {
++    int layer,count;
++    int64_t blob;
++    int ids[kMoreSlots];
++    unsigned long long sources[kMoreSlots];
++    float logits[kMoreTokens*kMoreExperts];
++    int32_t pred[kMoreTokens*8];
++    float weights[kMoreTokens*8];
++};
++static_assert(sizeof(Sm86MoreMeta)%16==0);
++inline uint64_t sm86_more_stride(uint64_t blob) {return (blob+15u)&~uint64_t(15);}
++inline uint64_t sm86_more_offset(uint64_t blob) {return sm86_more_stride(64*blob);}
++inline uint64_t sm86_more_slot_bytes(uint64_t blob) {return sizeof(Sm86MoreMeta)+kMoreSlots*sm86_more_stride(blob);}
++inline uint64_t sm86_more_arena_bytes(uint64_t blob) {return sm86_more_offset(blob)+2*sm86_more_slot_bytes(blob);}
++inline Sm86MoreMeta* sm86_more_slot(uint8_t* base,uint64_t blob,int layer) {
++    return reinterpret_cast<Sm86MoreMeta*>(base+sm86_more_offset(blob)+(layer&1)*sm86_more_slot_bytes(blob));
++}
++void sm86_more_prepare(Sm86MoreMeta*,const int32_t*,int,int,int,const int32_t*,const unsigned long long*,int64_t,int64_t,void*);
++void fetch_rebase_admit_sm86(const unsigned long long*,const int32_t*,const int32_t*,const int32_t*,const int32_t*,
++    unsigned long long*,uint8_t*,int64_t,const Sm86MoreMeta*,int64_t,int,const unsigned long long*,uint32_t*,void*);
++void fetch_rebase_more_sm86(const unsigned long long*,const int32_t*,const int32_t*,const int32_t*,const int32_t*,
++                            unsigned long long*,uint8_t*,int64_t,int,const Sm86MoreMeta*,int64_t,int,void*);
++}
+diff --git a/src/models/qwen4exp/kernels/attn_chain_kernel.cuh b/src/models/qwen4exp/kernels/attn_chain_kernel.cuh
+--- a/src/models/qwen4exp/kernels/attn_chain_kernel.cuh
++++ b/src/models/qwen4exp/kernels/attn_chain_kernel.cuh
+@@ -139,7 +139,7 @@
+                  ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(bar)), "l"(pol) : "memory");
+ #endif
+ }
+-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900 || (BASALT_CUDA_CC == 86 && defined(MID_VARIANT)))
+ __device__ __forceinline__ unsigned ldca32(const void* p) { unsigned v; asm volatile("ld.global.ca.u32 %0,[%1];" : "=r"(v) : "l"(p)); return v; }
+ __device__ __forceinline__ unsigned short ldca16(const void* p) { unsigned short v; asm volatile("ld.global.ca.u16 %0,[%1];" : "=h"(v) : "l"(p)); return v; }
+ // pair_xfrag with L1-cached loads (L1 invalidated by the acquire): the replicas are written in this kernel (the nc path is only for kernel-constant data)
+diff --git a/src/models/qwen4exp/kernels/mid_chain.cu b/src/models/qwen4exp/kernels/mid_chain.cu
+--- a/src/models/qwen4exp/kernels/mid_chain.cu
++++ b/src/models/qwen4exp/kernels/mid_chain.cu
+@@ -98,10 +98,26 @@
+     p.stamps[((size_t) p.lay * kMidStampCtas + b) * kMidStampPts + pt] = t;
+ }
+ 
++#if BASALT_CUDA_CC == 86 && defined(MID_VARIANT)
++// SM86: cooperative 16-byte copies. Each thread waits for its own async
++// transactions; the caller's subgroup/CTA barrier publishes the whole tile.
++// No TMA descriptor or transaction barrier is needed.
++__device__ __forceinline__ void mid_copy16(void* dst, const void* src) {
++    const unsigned d = (unsigned)__cvta_generic_to_shared(dst);
++    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(d), "l"(src) : "memory");
++}
++template<int Threads>
++__device__ __forceinline__ void mid_copy(void* dst,const void* src,int bytes,int tid) {
++    for (int i=tid*16; i<bytes; i+=Threads*16)
++        mid_copy16((char*)dst+i,(const char*)src+i);
++    asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
++}
++#endif
++
+ // TM: the window's rows, or (TM > RXT) their bound, the rows then read from p.T
+ template <int TM, int FQ, int FZ, int FO, bool ST>
+ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
+-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900 || (BASALT_CUDA_CC == 86 && defined(MID_VARIANT)))
+     const int T = TM <= RXT ? TM : p.T;
+ #define STP(cond, pt) do { if constexpr (ST) { if (cond) stamp_at(p, b, pt); } } while (0)
+     extern __shared__ __align__(128) char sm_dyn[];
+@@ -111,10 +127,12 @@
+     const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, G = gridDim.x;
+     unsigned tk = 0;
+     if (tid == 0) tk = atomicInc(&p.cnt[2 * NCTR], (unsigned) (G - 1));   // arrival ticket; wraps, never cleared
++#if BASALT_CUDA_CC != 86
+     if (tid == 0) {
+         for (int s = 0; s < P_SLOTS; ++s) mbar_init(&P.slot[s], 1);
+         mbar_init(&P.ofull, 1); mbar_init(&P.oxbar, 1); mbar_init(&P.rbar, 1);
+     }
++#endif
+     {   // the layer's arguments: one batch of independent loads, issued before any bulk copy
+         constexpr int NR = (int) (sizeof(DecRecArgs) / 4);
+         static_assert(NR <= CT, "argument batch");
+@@ -150,6 +168,7 @@
+     const bool out_role = n_out > 0;
+     // the weights do not depend on the first read: the CTA's first pair tiles and the rec head's state and conv history
+     // are requested before the grid dependency wait
++#if BASALT_CUDA_CC != 86
+     if (tid == 0) { pfence(); for (int k = 0; k < P.geo.ns && k < mine; ++k) m_fill(p, P, ps, k, sm); }
+     if (rec_role && tid == 96) {
+         const int head = b - rec0, qh = head % R_HK, qk = S * R_HK;
+@@ -170,6 +189,7 @@
+         if (ot + G < O_TILES) pf_l2(P.lwo + (size_t) ((ot + G) * 16) * P.geo.orow, (size_t) 16 * P.geo.orow);
+         STP(true, ST_OUT_REQ1);
+     };
++#endif
+     pdl_wait();
+     STP(tid == 0, ST_WAIT);
+     if (b == 0 && tid == 0) for (int k = 0; k < NCTR; ++k) p.cnt[(1 - p.par) * NCTR + k] = 0;   // the set the next launch uses
+@@ -180,10 +200,12 @@
+         const int gi = wp >> 3, lw = wp & 7, ltid = tid & 255, g = lane >> 2, t = lane & 3;
+         const int hb = lw & 3, n = hb & 1, nchunk = P_NIN / 512, nb32 = P_NIN / 32;
+         float* gred = reinterpret_cast<float*>(sm + OFF_PRED) + gi * 1024;
++#if BASALT_CUDA_CC != 86
+         XFrag xs[3];
+ #pragma unroll
+         for (int j = 0; j < 3; ++j)
+             if (mine > 0 && (lw >> 2) + 2 * j < nchunk) pair_xfrag_cg(xs[j], (lw >> 2) + 2 * j, hb, g, t, p.xq, nb32, T);
++#endif
+         // the rec heads' alpha/beta (job = head * 2T + 2t + beta), dealt over the CTAs of the second group
+         auto ab_jobs = [&]() {
+             const int j0 = full ? (b - Q3_0) * 8 : b * 8, js = full ? 320 : G * 8;
+@@ -202,11 +224,37 @@
+             const int ns = P.geo.ns, slot = k % ns;
+             const uint8_t* s; int by, ty, no, row0; float* y;
+             m_tile(p, P, ps.tile(k), s, by, ty, y, no, row0);
++#if BASALT_CUDA_CC == 86
++            mid_copy<256>(sm + (size_t)slot * P.geo.slotb, s, by, ltid);
++            barn(2 + gi, 256);
++#else
+             mwait(&P.slot[slot], ((PH >> (PB_SLOT + slot)) ^ (unsigned) (k / ns)) & 1u);   // slot uses before tile k: k / ns
++#endif
+             const uint8_t* sl = reinterpret_cast<const uint8_t*>(sm) + (size_t) slot * P.geo.slotb;
+             const int row_bytes = (P_NIN / 256) * sb_bytes(ty);
+             float acc[4] = {0.f, 0.f, 0.f, 0.f};
++#if BASALT_CUDA_CC == 86
++            // Match dense_tc_sm86_body: four warps accumulate all chunks in
++            // increasing order, then reduce the four partials without reassociation.
++            if (lw < 4) by_tq_tz<FQ, FZ>(ty, P.geo.tq, [&](auto TY) {
++                constexpr int TYPE = decltype(TY)::value;
++                constexpr int SB = Fmt<TYPE>::SB;
++                uint32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
++                if constexpr (TYPE == 23) {
++                    const uint32_t* tbl = reinterpret_cast<const uint32_t*>(dtc_iq4nl);
++                    t0 = tbl[0]; t1 = tbl[1]; t2 = tbl[2]; t3 = tbl[3];
++                }
++                for (int c = 0; c < nchunk; ++c) {
++                    XFrag xf;
++                    pair_xfrag_cg(xf, c, hb, g, t, p.xq, nb32, T);
++                    const int off = (2 * c + (hb >> 1)) * SB;
++                    const uint8_t* const rows[2] = {sl + g * row_bytes + off, sl + (g + 8) * row_bytes + off};
++                    half_sb_terms<TYPE>(acc, rows, n, t, xf, t0, t1, t2, t3, P.grid);
++                }
++            });
++#else
+             by_tq_tz<FQ, FZ>(ty, P.geo.tq, [&](auto TY) { pair_terms_xr<decltype(TY)::value>(acc, sl + g * row_bytes, sl + (g + 8) * row_bytes, lw, hb, n, t, nchunk, xs, P.grid); });
++#endif
+             float* rw = gred + lw * 16 * kMaxCols;
+             rw[g * kMaxCols + 2 * t] = acc[0];
+             rw[g * kMaxCols + 2 * t + 1] = acc[1];
+@@ -215,13 +263,19 @@
+             barn(2 + gi, 256);
+             STP(ltid == 0 && k < ST_PAIR_REL - ST_TILE0, ST_TILE0 + k);   // the first tiles only: the record has room for seven
+             const bool qrel = ps.tile(k) < P_NTQ && (k + 2 >= mine || ps.tile(k + 2) >= P_NTQ);   // this group's last qkv tile
++#if BASALT_CUDA_CC != 86
+             if (ltid == 0 && k + ns < mine && !qrel) { pfence(); m_fill(p, P, ps, k + ns, sm); }   // the slot's next tile
++#endif
+             if (ltid < 16 * kMaxCols) {
+                 const int row = ltid / kMaxCols, col = ltid % kMaxCols;
+                 if (col < T) {
+                     const float* rr2 = gred + row * kMaxCols + col;
+                     constexpr int WS = 16 * kMaxCols;
++#if BASALT_CUDA_CC == 86
++                    const float v = (rr2[0] + rr2[WS]) + (rr2[2 * WS] + rr2[3 * WS]);
++#else
+                     const float v = ((rr2[0] + rr2[4 * WS]) + (rr2[WS] + rr2[5 * WS])) + ((rr2[2 * WS] + rr2[6 * WS]) + (rr2[3 * WS] + rr2[7 * WS]));
++#endif
+                     if (ty == kNativeI8Row)   // times the row's scale, past the matrix's codes
+                         y[(size_t) col * no + row0 + row] = i8row_out(v, ps.tile(k) < P_NTQ ? P.lwq : P.lwz, no, row_bytes, row0 + row);
+                     else
+@@ -232,7 +286,9 @@
+             if (gi == 1 && (full ? (b >= Q3_0 && b < Q3_0 + 40 && k == 1) : qrel)) ab_jobs();
+             if (ltid == 0 && qrel) { STP(true, ST_PAIR_REL + gi); redrel(&c[C_PAIR]); }
+             if (p.rflag != 0 && ltid == 0 && ps.tile(k) < P_NTQ) redrel(&flg[ps.tile(k)]);
++#if BASALT_CUDA_CC != 86
+             if (ltid == 0 && k + ns < mine && qrel) { pfence(); m_fill(p, P, ps, k + ns, sm); }   // after the release
++#endif
+         }
+         if (ltid == 0) { STP(true, ST_PZ_REL + gi); redrel(&c[C_PZ]); }
+         // every slot's uses by both groups
+@@ -242,7 +298,9 @@
+     }
+     if (p.pair_only != 0) return;
+     // ======== out tile into smem (the pair's ring is free; rec lives above it)
++#if BASALT_CUDA_CC != 86
+     if (out_role && !rec_role && tid == 32) out_req(b);
++#endif
+     // ======== rec (the heads over the last CTAs; rec_rank's code with RecS)
+     for (int hi = 0; hi < n_heads; ++hi) {
+         const DecRecArgs& a = P.ra;
+@@ -287,7 +345,17 @@
+             zz[t] = 0.0f;
+         }
+         // the state tile: after the hop and the qkv loads (an in-flight 64 KB copy delays this SM's loads and polls)
++#if BASALT_CUDA_CC == 86
++        // State is [S][HV*S], not contiguous by head. Preserve TMA's
++        // row-major tile layout, using one aligned float4 per transaction.
++        for(int i=tid;i<S*S/4;i+=CT) {
++            const int row=i/(S/4), c4=i%(S/4);
++            mid_copy16(sm+(size_t)i*16, a.state+((size_t)row*a.h_v+head)*S+c4*4);
++        }
++        asm volatile("cp.async.commit_group;" ::: "memory");
++#else
+         if (tid == 0) { pfence(); mbar_expect_tx(&P.rbar, S * S * 4); tma_2d(sm, reinterpret_cast<const CUtensorMap*>(&p.stm), head * S, 0, &P.rbar); }
++#endif
+         float yq[TM], yk[TM], yv[TM];   // yv: rank's value columns (rg 1), held for the second half's staging
+ #pragma unroll
+         for (int t = 0; t < TM; ++t) {
+@@ -319,7 +387,12 @@
+             if (rank == 0) a.gate[(size_t) ltid * a.h_v + head] = RS_.g[rank][ltid];
+             if (rank == 1) a.beta[(size_t) ltid * a.h_v + head] = RS_.b[rank][ltid];
+         }
++#if BASALT_CUDA_CC == 86
++        asm volatile("cp.async.wait_group 0;" ::: "memory");
++        cbar();
++#else
+         MW(&P.rbar, PB_REC);   // the state tile (tensor copy issued above)
++#endif
+         STP(tid == 0, ST_R_STATE);
+         float sreg[RPG];
+         {
+@@ -328,7 +401,9 @@
+             for (int r = 0; r < RPG; ++r) sreg[r] = stile[(rg * RPG + r) * S + col];
+         }
+         cbar();   // the state tile is consumed (the out tile lands there); also the ranks' qn/kn
++#if BASALT_CUDA_CC != 86
+         if (out_role && hi == n_heads - 1 && tid == 32) out_req(b);
++#endif
+         float wsum_t = 0.0f;
+         for (int t = 0; t < T; ++t) {
+             if (TM > RXT && t == RXT) {   // the second half's q/k/v into the staging rows, once every rank has read the first's
+@@ -402,8 +477,15 @@
+         const uint8_t* xsm = oxs ? reinterpret_cast<const uint8_t*>(sm + P.geo.ox) : P.lyq;
+         float* red = reinterpret_cast<float*>(sm + P.geo.ored);
+         if (oxs) {
++#if BASALT_CUDA_CC == 86
++            if (tid == 0) spin_ge(&c[C_REC], R_HV);
++            cbar();
++            mid_copy<CT>(sm+P.geo.ox,P.lyq,T*nb32*kQ81,tid);
++            cbar();
++#else
+             if (tid == 0) hop_copy(&c[C_REC], R_HV, sm + P.geo.ox, P.lyq, (unsigned) (T * nb32 * kQ81), &P.oxbar);
+             MW(&P.oxbar, PB_OX);
++#endif
+         } else {
+             if (tid == 0) spin_ge(&c[C_REC], R_HV);
+             cbar();
+@@ -412,7 +494,16 @@
+ #pragma unroll 1
+         for (int oj = 0; oj < n_out; ++oj) {
+         const int ot = b + oj * G;
++#if BASALT_CUDA_CC == 86
++        for(int i=tid;i<16*(P.geo.orb/16);i+=CT) {
++            const int row=i/(P.geo.orb/16), col=(i%(P.geo.orb/16))*16;
++            mid_copy16(sm+(size_t)row*P.geo.ors+col,P.lwo+(size_t)(ot*16+row)*P.geo.orow+col);
++        }
++        asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
++        cbar();
++#else
+         MW(&P.ofull, PB_OW);
++#endif
+         STP(tid == 0, ST_OFULL);
+         const uint8_t* slot = reinterpret_cast<const uint8_t*>(sm);
+         if constexpr (Q8_SPLIT2) {
+@@ -522,7 +613,9 @@
+             }
+         }
+         cbar();
++#if BASALT_CUDA_CC != 86
+         if (oj + 1 < n_out && tid == 32) out_req(ot + G);   // the tile region is free
++#endif
+         if (tid < 16 * RC) {
+             const int row = tid / RC, col = tid % RC;
+             if (col < T) {
+@@ -611,6 +704,11 @@
+ bool types_ok(const MidChainArgs& a) {
+     if (a.type_q == kNativeI8Row && a.type_z == kNativeI8Row && a.type_o == kNativeI8Row) return I8ROW_FITS && a.stamps == nullptr;
+     if (!type_ok(a.type_q) || !type_ok(a.type_z) || !type_ok(a.type_o)) return false;
++#if BASALT_CUDA_CC == 86
++    // A3B's real GGUF mix: Q5_K projections, separate Q8_0 output.
++    // The persistent chain never reads the output weights in this mode.
++    if (!a.out && a.type_q == 13 && a.type_z == 13 && a.type_o == 8) return true;
++#endif
+     const int n8 = (a.type_q == 8) + (a.type_z == 8) + (a.type_o == 8);
+     return n8 == 0 || (n8 == 3 && a.stamps == nullptr);
+ }
+@@ -646,6 +744,13 @@
+ void MID_FN(mid_chain_init)() {
+ #ifndef MID_VARIANT
+     mid_chain_init_a3b();
++#if BASALT_CUDA_CC == 86
++    return;
++#endif
++#endif
++#if BASALT_CUDA_CC == 86
++    const char* mode=std::getenv("BASALT_SM86_MID_CHAIN");
++    if (!mode || std::strcmp(mode,"1")!=0) return;
+ #endif
+     MidDev& d = mid_dev();
+     if (d.checked) return;
+@@ -654,7 +759,11 @@
+     cudaGetDevice(&dev);
+     cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+-    if (!hc_fused_supported() || sms < kMidMinCtas || optin < SMEM_MAX) {
++    if (
++#if BASALT_CUDA_CC != 86
++        !hc_fused_supported() ||
++#endif
++        sms < kMidMinCtas || optin < SMEM_MAX) {
+         basalt::log::warn("basalt", "mid_chain: device not covered (%d SMs, %d B optin smem; need %d, %d): the unfused kernels run", sms, optin, kMidMinCtas, SMEM_MAX);
+         return;
+     }
+@@ -673,12 +782,27 @@
+ #define X(a, b, c) if (ok) ok = cudaFuncSetAttribute((const void*) mid_pick(t, a, b, c), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
+         MID_TRIPLES
+ #undef X
++#if BASALT_CUDA_CC == 86
++        const auto resident = [&](MFn f) {
++            int n=0;
++            return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n,f,CT,SMEM_MAX)==cudaSuccess && n>=1;
++        };
++        if(ok) ok=resident(mid_pick(t,0,0,0)) && resident(mid_pick(t,0,0,0,true)) && resident(mid_pick(t,14,14,14,true));
++#define X(a,b,c) if(ok) ok=resident(mid_pick(t,a,b,c));
++        MID_TRIPLES
++#undef X
++#endif
+     }
+     cudaDeviceSynchronize();
+     d.ok = ok && cudaGetLastError() == cudaSuccess;
+     if (!d.ok) {
++#if BASALT_CUDA_CC == 86
++        basalt::log::warn("basalt", "SM86 mid_chain: initialization/residency check failed; keep unfused dispatch");
++        cudaGetLastError();
++#else
+         basalt::log::error("basalt", "mid_chain: FATAL: kernel initialisation failed on a covered device (%s)", cudaGetErrorString(cudaGetLastError()));
+         std::exit(1);
++#endif
+     }
+ }
+ 
+@@ -697,6 +821,17 @@
+ bool MID_FN(mid_chain_supported)(const MidChainArgs& a) {
+ #ifndef MID_VARIANT
+     if (a.rec.n_embd == 2048) return mid_chain_supported_a3b(a);
++#if BASALT_CUDA_CC == 86
++    return false;
++#endif
++#endif
++#if BASALT_CUDA_CC == 86
++    const char* mode=std::getenv("BASALT_SM86_MID_CHAIN");
++    if(!mode || std::strcmp(mode,"1")!=0) return false;
++    if(!types_ok(a) || a.T<1 || a.T>kMidChainMaxT) return false;
++    const auto geo=make_geo(a.type_q,a.type_z,a.type_o,o_rc(a.T));
++    if(geo.ns<2 || geo.slotb%16 || geo.orb%16 || geo.ors%16 || geo.orow%16 ||
++       ((uintptr_t)a.rec.yq&15) || ((uintptr_t)a.xq&15)) return false;
+ #endif
+     const MidDev& d = mid_dev();
+     return d.ok && a.ctas >= 0 && a.ctas <= d.ctas && (a.ctas == 0 || a.ctas >= kMidMinCtas) && a.T >= 1 && a.T <= kMidChainMaxT && types_ok(a) &&
+@@ -734,12 +869,14 @@
+     p.lay = a.ord;
+     p.in_place = a.in_place ? 1 : 0;
+     p.rflag = a.rec_flags ? 1 : 0;
++#if BASALT_CUDA_CC != 86
+     CUtensorMap stm_map;
+     if (!tmap_2d(&stm_map, a.rec.state, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, (uint64_t) R_HV * S, S, (uint64_t) R_HV * S * 4, S, S)) {
+         basalt::log::error("basalt", "mid_chain: the state's tensor map failed");
+         std::exit(1);
+     }
+     std::memcpy(&p.stm, &stm_map, sizeof stm_map);
++#endif
+     // consecutive launches of a graph alternate between two counter sets; the first zeroes both, the others clear the
+     // set the next one uses once their predecessor has completed (see the kernel)
+     p.par = (unsigned) (a.ord & 1);
+diff --git a/src/models/qwen4exp/kernels/q6k_head.cu b/src/models/qwen4exp/kernels/q6k_head.cu
+--- a/src/models/qwen4exp/kernels/q6k_head.cu
++++ b/src/models/qwen4exp/kernels/q6k_head.cu
+@@ -128,23 +128,25 @@
+ // Lane L stands for native_mmvq's threads L, L+32, L+64, L+96, whose blocks are kbx = v, v + 4, v + 8 (v = tid / 32);
+ // their sums are added in the cross-warp order before the same xor tree.  The next row's weights are loaded while
+ // this one is computed.
+-template <int NC, bool TOP = false>
++template <int NC, bool TOP = false, int BP = BPR>
+ __device__ __forceinline__ void q6k_rows(const Q6KBlock* __restrict__ w, const int2* const* xc, float* __restrict__ y,
+                                          int n_out, int row0, int stride, int lane, Top* top = nullptr,
+                                          const int32_t* __restrict__ map = nullptr) {
+-    constexpr int kb[BPR] = {0, 4, 8, 1, 5, 9, 2, 6, 3, 7};
+-    constexpr int vt[BPR] = {0, 0, 0, 1, 1, 1, 2, 2, 3, 3};
+-    W6 cur[BPR];
++    static_assert(BP==8 || BP==10);
++    constexpr int kb10[10]={0,4,8,1,5,9,2,6,3,7};
++    constexpr int kb8[8]={0,4,1,5,2,6,3,7};
++    const int* kb=BP==8?kb8:kb10;
++    W6 cur[BP];
+     if (row0 < n_out) {
+ #pragma unroll
+-        for (int c = 0; c < BPR; ++c) cur[c] = q6_load(w + (size_t) row0 * BPR + kb[c], lane);
++        for (int c = 0; c < BP; ++c) cur[c] = q6_load(w + (size_t) row0 * BP + kb[c], lane);
+     }
+     for (int row = row0; row < n_out; row += stride) {
+         const int nrow = row + stride;
+-        W6 nxt[BPR];
++        W6 nxt[BP];
+         if (nrow < n_out) {
+ #pragma unroll
+-            for (int c = 0; c < BPR; ++c) nxt[c] = q6_load(w + (size_t) nrow * BPR + kb[c], lane);
++            for (int c = 0; c < BP; ++c) nxt[c] = q6_load(w + (size_t) nrow * BP + kb[c], lane);
+         }
+         float p[VT][NC];
+ #pragma unroll
+@@ -152,9 +154,9 @@
+ #pragma unroll
+             for (int j = 0; j < NC; ++j) p[v][j] = 0.0f;
+ #pragma unroll
+-        for (int c = 0; c < BPR; ++c)
+-#pragma unroll
+-            for (int j = 0; j < NC; ++j) p[vt[c]][j] += q6_apply(cur[c], xc[j], kb[c] * (QK / Q8K), lane);
++        for (int c = 0; c < BP; ++c)
++#pragma unroll
++            for (int j = 0; j < NC; ++j) p[kb[c]%4][j] += q6_apply(cur[c], xc[j], kb[c] * (QK / Q8K), lane);
+ #pragma unroll
+         for (int j = 0; j < NC; ++j) {
+             float t = p[0][j];
+@@ -169,18 +171,19 @@
+             if (lane == 0) y[(size_t) j * n_out + row] = t;
+         }
+ #pragma unroll
+-        for (int c = 0; c < BPR; ++c) cur[c] = nxt[c];
++        for (int c = 0; c < BP; ++c) cur[c] = nxt[c];
+     }
+ }
+ 
+ constexpr int XBLK = BPR * QK / Q8K;   // q8_1 blocks per column
+ 
+-template <int NC>
++template <int NC, int BP = BPR>
+ __global__ void __launch_bounds__(WPB * WARP) q6k_head_kernel(const Q6KBlock* __restrict__ w,
+                                                               const Q81Block* __restrict__ x, float* __restrict__ y,
+                                                               int n_out) {
++    constexpr int XB=BP*QK/Q8K;
+     extern __shared__ __align__(16) int2 xe[];
+-    for (int i = threadIdx.x; i < NC * XBLK * 8; i += blockDim.x) {
++    for (int i = threadIdx.x; i < NC * XB * 8; i += blockDim.x) {
+         const int b = i / 8, pos = i % 8;
+         const Q81Block* blk = x + b;
+         const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
+@@ -190,9 +193,9 @@
+     __syncthreads();
+     const int2* xc[NC];
+ #pragma unroll
+-    for (int j = 0; j < NC; ++j) xc[j] = xe + (size_t) j * XBLK * 8;
++    for (int j = 0; j < NC; ++j) xc[j] = xe + (size_t) j * XB * 8;
+     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+-    q6k_rows<NC>(w, xc, y, n_out, blockIdx.x * WPB + warp, gridDim.x * WPB, lane);
++    q6k_rows<NC,false,BP>(w, xc, y, n_out, blockIdx.x * WPB + warp, gridDim.x * WPB, lane);
+ }
+ 
+ // One column, n_in 2560: the logits, and the argmax (first on ties) with its softmax probability over all rows,
+@@ -261,28 +264,28 @@
+     }
+ }
+ 
+-template <int NC>
++template <int NC, int BP = BPR>
+ void launch_nc(const void* w, const void* x, float* y, int n_out, cudaStream_t s) {
+     // one resident wave: every warp walks rows with the grid's stride
+     static int grid_max[64] = {};
+     static std::atomic<bool> ready[64];
+     const int dev = opt_in_device("q6k_head");
+-    const size_t smem = (size_t) NC * XBLK * 8 * sizeof(int2);
++    const size_t smem = (size_t) NC * (BP*QK/Q8K) * 8 * sizeof(int2);
+     if (!ready[dev].load(std::memory_order_acquire)) {
+         std::lock_guard<std::mutex> lk(opt_in_mutex());
+         if (!ready[dev].load(std::memory_order_relaxed)) {
+-            opt_in_check(cudaFuncSetAttribute(q6k_head_kernel<NC>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem),
++            opt_in_check(cudaFuncSetAttribute(q6k_head_kernel<NC,BP>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem),
+                          "q6k_head");
+             int sms = 0, per_sm = 0;
+             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q6k_head_kernel<NC>, WPB * WARP, smem);
++            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q6k_head_kernel<NC,BP>, WPB * WARP, smem);
+             grid_max[dev] = (sms > 0 ? sms : 1) * (per_sm > 0 ? per_sm : 1);
+             ready[dev].store(true, std::memory_order_release);
+         }
+     }
+     const long long want = ((long long) n_out + WPB - 1) / WPB;
+     const unsigned grid = (unsigned) (want < grid_max[dev] ? want : grid_max[dev]);
+-    q6k_head_kernel<NC><<<grid, WPB * WARP, smem, s>>>((const Q6KBlock*) w, (const Q81Block*) x, y, n_out);
++    q6k_head_kernel<NC,BP><<<grid, WPB * WARP, smem, s>>>((const Q6KBlock*) w, (const Q81Block*) x, y, n_out);
+ }
+ 
+ // ---- the 2-bit copy and the two-stage argmax (head_proxy.cuh)
+@@ -367,7 +370,10 @@
+ 
+ }  // namespace
+ 
+-bool q6k_head_supported(int n_in, int ncols) { return n_in == BPR * QK && ncols >= 1 && ncols <= 8; }
++bool q6k_head_supported(int n_in,int ncols) {
++    static const bool a3b=[] {const char* e=std::getenv("BASALT_SM86_Q6K_HEAD");return e && e[0]=='1' && e[1]=='\0';}();
++    return (n_in==BPR*QK || (BASALT_CUDA_CC==86 && a3b && n_in==2048)) && ncols>=1 && ncols<=8;
++}
+ 
+ size_t q6k_head_top1_scratch_bytes() { return 4096 * 3 * sizeof(float) + 256; }
+ 
+@@ -407,15 +413,28 @@
+         std::exit(1);
+     }
+     const auto s = (cudaStream_t) stream;
+-    switch (ncols) {
+-        case 1: launch_nc<1>(weights, x_q8_1, y, n_out, s); break;
+-        case 2: launch_nc<2>(weights, x_q8_1, y, n_out, s); break;
+-        case 3: launch_nc<3>(weights, x_q8_1, y, n_out, s); break;
+-        case 4: launch_nc<4>(weights, x_q8_1, y, n_out, s); break;
+-        case 5: launch_nc<5>(weights, x_q8_1, y, n_out, s); break;
+-        case 6: launch_nc<6>(weights, x_q8_1, y, n_out, s); break;
+-        case 7: launch_nc<7>(weights, x_q8_1, y, n_out, s); break;
+-        default: launch_nc<8>(weights, x_q8_1, y, n_out, s); break;
++    if(n_in==2048) {
++        switch (ncols) {
++            case 1: launch_nc<1,8>(weights, x_q8_1, y, n_out, s); break;
++            case 2: launch_nc<2,8>(weights, x_q8_1, y, n_out, s); break;
++            case 3: launch_nc<3,8>(weights, x_q8_1, y, n_out, s); break;
++            case 4: launch_nc<4,8>(weights, x_q8_1, y, n_out, s); break;
++            case 5: launch_nc<5,8>(weights, x_q8_1, y, n_out, s); break;
++            case 6: launch_nc<6,8>(weights, x_q8_1, y, n_out, s); break;
++            case 7: launch_nc<7,8>(weights, x_q8_1, y, n_out, s); break;
++            default: launch_nc<8,8>(weights, x_q8_1, y, n_out, s); break;
++        }
++    } else {
++        switch (ncols) {
++            case 1: launch_nc<1>(weights, x_q8_1, y, n_out, s); break;
++            case 2: launch_nc<2>(weights, x_q8_1, y, n_out, s); break;
++            case 3: launch_nc<3>(weights, x_q8_1, y, n_out, s); break;
++            case 4: launch_nc<4>(weights, x_q8_1, y, n_out, s); break;
++            case 5: launch_nc<5>(weights, x_q8_1, y, n_out, s); break;
++            case 6: launch_nc<6>(weights, x_q8_1, y, n_out, s); break;
++            case 7: launch_nc<7>(weights, x_q8_1, y, n_out, s); break;
++            default: launch_nc<8>(weights, x_q8_1, y, n_out, s); break;
++        }
+     }
+     const cudaError_t e = cudaGetLastError();
+     if (e != cudaSuccess) {
+diff --git a/src/models/qwen4exp/kernels/verify_kernels.cu b/src/models/qwen4exp/kernels/verify_kernels.cu
+--- a/src/models/qwen4exp/kernels/verify_kernels.cu
++++ b/src/models/qwen4exp/kernels/verify_kernels.cu
+@@ -5,6 +5,7 @@
+ #include "basalt/core/device_copy.hpp"
+ #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+ #include "resident_plan.cuh"
++#include "../decode/verify/sm86_more.hpp"
+ #include "basalt/kernels/gdn_commit.cuh"
+ #include "basalt/kernels/wait_abort.hpp"
+ #include "basalt/kernels/dp4a.hpp"
+@@ -493,7 +494,12 @@
+             const uint64_t take = min(min(o1 - o, pf.n[r] - ro), (uint64_t) 32768);
+             const char* src = (const char*) pf.p[r] + ro;
+             if (take >= 16) {
++#if BASALT_CUDA_CC >= 90
+                 asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) (take & ~15ull)) : "memory");
++#else
++                for (uint64_t off = 0; off < take; off += 128)
++                    asm volatile("prefetch.global.L2 [%0];" ::"l"(src + off) : "memory");
++#endif
+                 last = src + (take & ~15ull) - 16;
+             }
+             o += take;
+@@ -745,6 +751,121 @@
+     }
+ }
+ 
++#if BASALT_CUDA_CC == 86
++// Assign one source blob to each CTA; distribute all CTAs across the actual
++// number of routed groups. Avoid a 64-bit divide and a pointer-table load
++// for each 16-byte copy. The byte layout is identical to fetch_blobs_kernel.
++__global__ void fetch_blobs_sm86_kernel(const unsigned long long* __restrict__ src,
++                                        const int32_t* __restrict__ n,
++                                        uint4* __restrict__ dst, long long per) {
++    const int count = *n;
++    if (count <= 0) return;
++    const unsigned groups = (unsigned) count;
++    const unsigned group = blockIdx.x % groups;
++    const unsigned tile = blockIdx.x / groups;
++    const unsigned tiles = (gridDim.x - 1 - group) / groups + 1;
++    const uint4* __restrict__ from = reinterpret_cast<const uint4*>(src[group]);
++    uint4* __restrict__ to = dst + (long long) group * per;
++    const long long stride = (long long) tiles * blockDim.x;
++    for (long long i = (long long) tile * blockDim.x + threadIdx.x; i < per; i += stride)
++        to[i] = from[i];
++}
++
++// Sources are immutable per-layer aliases indexed by the router's grouped
++// entries, NOT stage_ptr. Only one CTA per group publishes the destination.
++// All copying CTAs may run in any order: the main stream joins the copy
++// stream before its first read of stage_ptr or staging bytes.
++template<bool MORE>
++__global__ void fetch_rebase_sm86_kernel(const unsigned long long* __restrict__ aliases,
++                                         const int32_t* __restrict__ ids,
++                                         const int32_t* __restrict__ starts,
++                                         const int32_t* __restrict__ entries,
++                                         const int32_t* __restrict__ n,
++                                         unsigned long long* __restrict__ ptr,
++                                         uint4* __restrict__ dst,long long per,
++                                         const Sm86MoreMeta* meta,long long slot_stride,int layer,
++                                          const unsigned long long* admit=nullptr,const uint32_t* done=nullptr) {
++    const int count=*n;
++    if(count<=0)return;
++    const unsigned groups=(unsigned)count;
++    const unsigned group=blockIdx.x%groups;
++    const unsigned tile=blockIdx.x/groups;
++    const unsigned tiles=(gridDim.x-1-group)/groups+1;
++    const int eid=ids[entries[starts[group]]];
++    unsigned long long address=aliases[eid];
++    const unsigned long long reserved=admit?admit[eid]:0;
++    if(reserved && done && done[eid]) {
++        if(tile==0 && threadIdx.x==0)ptr[group]=reserved;
++        return;
++    }
++    if constexpr(MORE) {
++        if(meta && meta->layer==layer && meta->blob==per*16) {
++            for(int j=0;j<kMoreSlots;++j) {
++                if(j<meta->count && meta->ids[j]==eid && meta->sources[j]==address && address!=0) {
++                    const auto prefetched=(unsigned long long)((const uint8_t*)meta+sizeof(Sm86MoreMeta)+(long long)j*slot_stride);
++                    if(!reserved) {
++                        if(tile==0 && threadIdx.x==0)ptr[group]=prefetched;
++                        return;
++                    }
++                    address=prefetched;
++                    break;
++                }
++            }
++        }
++    }
++    const uint4* __restrict__ from=reinterpret_cast<const uint4*>(address);
++    uint4* __restrict__ to=reserved?reinterpret_cast<uint4*>(reserved):dst+(long long)group*per;
++    const long long stride=(long long)tiles*blockDim.x;
++    for(long long i=(long long)tile*blockDim.x+threadIdx.x;i<per;i+=stride)
++        to[i]=from[i];
++    if(tile==0 && threadIdx.x==0) ptr[group]=reinterpret_cast<unsigned long long>(to);
++}
++__global__ void sm86_fetch_mark(const int32_t* ids,const int32_t* starts,const int32_t* entries,
++    const int32_t* n,const unsigned long long* targets,uint32_t* done) {
++    const int i=threadIdx.x;
++    if(i<*n) {
++        const int eid=ids[entries[starts[i]]];
++        if(targets[eid])done[eid]=1;
++    }
++}
++__global__ void sm86_more_select(Sm86MoreMeta* m,const int32_t* pred,int n,int ne,int layer,
++                                const int32_t* res,const unsigned long long* aliases,long long blob) {
++    __shared__ int rank[256];
++    const int e=threadIdx.x;
++    int hits=0;
++    if(e<ne && res[e]<0 && aliases[e] && !(aliases[e]&15ull))
++        for(int i=0;i<n*8;++i) hits+=pred[i]==e;
++    rank[e]=hits>=2?hits*256+(255-e):0;
++    __syncthreads();
++    if(e==0) {
++        m->layer=layer;m->blob=blob;m->count=0;
++        for(int j=0;j<kMoreSlots;++j) {
++            int best=0,id=-1;
++            for(int i=0;i<ne;++i) if(rank[i]>best){best=rank[i];id=i;}
++            if(id<0)break;
++            rank[id]=0;m->ids[j]=id;m->sources[j]=aliases[id];++m->count;
++        }
++    }
++}
++__global__ void sm86_more_copy(Sm86MoreMeta* m,long long per,long long stride) {
++    const int slot=blockIdx.x/32,tile=blockIdx.x%32;
++    if(slot>=m->count)return;
++    const auto* src=(const uint4*)m->sources[slot];
++    auto* dst=(uint4*)((uint8_t*)m+sizeof(Sm86MoreMeta)+(long long)slot*stride);
++    for(long long i=(long long)tile*256+threadIdx.x;i<per;i+=32*256) dst[i]=src[i];
++}
++#endif
++__global__ void publish_staged_kinds_kernel(int32_t* kind, int32_t* cpu_count, const int32_t* dst,
++                                             const int32_t* entries, int cap) {
++    const int n = *entries;
++    for (int i = threadIdx.x; i < n && i < cap; i += blockDim.x) {
++        const int row = dst[i];
++        if (row >= 0 && row < cap && kind[row] == -1) {
++            kind[row] = 1;
++            atomicSub(cpu_count, 1);
++        }
++    }
++}
+ __global__ void rebase_ptrs_kernel(unsigned long long* ptr, const int32_t* n, unsigned long long base, long long bytes) {
+     const int count = *n;
+     for (int k = (int) threadIdx.x; k < count; k += (int) blockDim.x)
+@@ -815,10 +936,99 @@
+ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream) {
+     if (cap <= 0) return;
+     if (blob_bytes % 16 != 0) { basalt::log::error("basalt", "fetch_blobs: blob size must be a multiple of 16"); std::exit(1); }
++#if BASALT_CUDA_CC == 86
++    const char* mode = std::getenv("BASALT_SM86_PCIE_BLOCK_COPY");
++    if (mode != nullptr && mode[0] == '1' && mode[1] == '\0') {
++        fetch_blobs_sm86_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16));
++        check("fetch_blobs_sm86");
++        return;
++    }
++#endif
+     fetch_blobs_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16));
+     check("fetch_blobs");
+ }
+ 
++
++// Strict single-card device-staging only. The caller guarantees a completed
++// route (0 <= count <= cap <= 64), immutable IDs/group lists/alias table,
++// and an allocated cap*blob_bytes arena. No allocation, no host readback.
++void fetch_rebase_sm86(const unsigned long long* aliases,const int32_t* ids,
++                       const int32_t* starts,const int32_t* entries,const int32_t* n,
++                       unsigned long long* ptr,uint8_t* dst,int64_t blob_bytes,int cap,void* stream) {
++#if BASALT_CUDA_CC == 86
++    if(!aliases || !ids || !starts || !entries || !n || !ptr || !dst || !stream ||
++       cap<1 || cap>64 || blob_bytes<=0 || blob_bytes%16 || (reinterpret_cast<uintptr_t>(dst)&15u)) {
++        basalt::log::error("basalt","fetch_rebase_sm86: invalid staging arguments");std::exit(1);
++    }
++    fetch_rebase_sm86_kernel<false><<<48*8,256,0,(cudaStream_t)stream>>>(
++        aliases,ids,starts,entries,n,ptr,(uint4*)dst,(long long)(blob_bytes/16),nullptr,0,-1);
++    check("fetch_rebase_sm86");
++#else
++    (void)aliases;(void)ids;(void)starts;(void)entries;(void)n;(void)ptr;(void)dst;(void)blob_bytes;(void)cap;(void)stream;
++    basalt::log::error("basalt","fetch_rebase_sm86: SM86 only");std::exit(1);
++#endif
++}
++
++
++void sm86_more_prepare(Sm86MoreMeta* m,const int32_t* pred,int n,int ne,int layer,
++                       const int32_t* res,const unsigned long long* aliases,
++                       int64_t blob,int64_t stride,void* stream) {
++#if BASALT_CUDA_CC == 86
++    if(!m || !pred || !res || !aliases || !stream || n<2 || n>8 || ne<1 || ne>256 ||
++       blob<=0 || blob%16 || stride<blob || stride%16 || (reinterpret_cast<uintptr_t>(m)&15u)) {
++        basalt::log::error("basalt","invalid MoRE prefetch geometry");std::exit(1);
++    }
++    const auto st=(cudaStream_t)stream;
++    sm86_more_select<<<1,256,0,st>>>(m,pred,n,ne,layer,res,aliases,blob);
++    sm86_more_copy<<<kMoreSlots*32,256,0,st>>>(m,blob/16,stride);
++    check("sm86_more_prepare");
++#else
++    (void)m;(void)pred;(void)n;(void)ne;(void)layer;(void)res;(void)aliases;(void)blob;(void)stride;(void)stream;
++    basalt::log::error("basalt","MoRE prefetch is SM86 only");std::exit(1);
++#endif
++}
++void fetch_rebase_more_sm86(const unsigned long long* aliases,const int32_t* ids,const int32_t* starts,
++                            const int32_t* entries,const int32_t* n,unsigned long long* ptr,uint8_t* dst,
++                            int64_t blob,int cap,const Sm86MoreMeta* meta,int64_t stride,int layer,void* stream) {
++#if BASALT_CUDA_CC == 86
++    if(!aliases || !ids || !starts || !entries || !n || !ptr || !dst || !meta || !stream ||
++       cap<1 || cap>64 || blob<=0 || blob%16 || stride<blob || stride%16 ||
++       (reinterpret_cast<uintptr_t>(dst)&15u) || (reinterpret_cast<uintptr_t>(meta)&15u)) {
++        basalt::log::error("basalt","invalid MoRE stage geometry");std::exit(1);
++    }
++    fetch_rebase_sm86_kernel<true><<<48*8,256,0,(cudaStream_t)stream>>>(
++        aliases,ids,starts,entries,n,ptr,(uint4*)dst,blob/16,meta,stride,layer);
++    check("fetch_rebase_more_sm86");
++#else
++    (void)aliases;(void)ids;(void)starts;(void)entries;(void)n;(void)ptr;(void)dst;(void)blob;(void)cap;(void)meta;(void)stride;(void)layer;(void)stream;
++    basalt::log::error("basalt","MoRE staging is SM86 only");std::exit(1);
++#endif
++}
++
++// Captured for every strict staging layer; targets are updated between windows.
++void fetch_rebase_admit_sm86(const unsigned long long* aliases,const int32_t* ids,const int32_t* starts,
++    const int32_t* entries,const int32_t* n,unsigned long long* ptr,uint8_t* dst,
++    int64_t blob,const Sm86MoreMeta* meta,int64_t stride,int layer,const unsigned long long* targets,
++    uint32_t* done,void* stream) {
++#if BASALT_CUDA_CC == 86
++    auto st=(cudaStream_t)stream;
++    fetch_rebase_sm86_kernel<true><<<48*8,256,0,st>>>(aliases,ids,starts,entries,n,ptr,
++        (uint4*)dst,blob/16,meta,stride,layer,targets,done);
++    // Separate launch: never let one CTA mark a partially copied blob as complete.
++    sm86_fetch_mark<<<1,64,0,st>>>(ids,starts,entries,n,targets,done);
++    check("fetch_rebase_admit_sm86");
++#else
++    (void)aliases;(void)ids;(void)starts;(void)entries;(void)n;(void)ptr;(void)dst;(void)blob;
++    (void)meta;(void)stride;(void)layer;(void)targets;(void)done;(void)stream;
++    basalt::log::error("basalt","ADAPT_FETCH is SM86 only");std::exit(1);
++#endif
++}
++
++void publish_staged_kinds(int32_t* kind, int32_t* cpu_count, const int32_t* dst,
++                          const int32_t* entries, int cap, void* stream) {
++    publish_staged_kinds_kernel<<<1, 128, 0, (cudaStream_t)stream>>>(kind, cpu_count, dst, entries, cap);
++    check("publish_staged_kinds");
++}
+ void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream) {
+     rebase_ptrs_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ptr, n, (unsigned long long) base, (long long) blob_bytes);
+     check("rebase_ptrs");
+@@ -1114,6 +1324,22 @@
+ static void gdn_ab_multi_tile(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
+                               float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
+     const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
++#if BASALT_CUDA_CC == 86
++    const char* small=std::getenv("BASALT_SM86_SMALL_UNR");
++    if(n_embd==2048 && small && (std::atoi(small)&2)) {
++        if(n_tok<=4)
++            launch_pdl(gdn_ab_multi_unrolled_kernel<4,8>,dim3(blocks),dim3(64),0,(cudaStream_t)stream,
++                       x,w_alpha,w_beta,dt,ssm_a,gate,beta,n_embd,h_v,n_tok);
++        else if(n_tok<=6)
++            launch_pdl(gdn_ab_multi_unrolled_kernel<6,8>,dim3(blocks),dim3(64),0,(cudaStream_t)stream,
++                       x,w_alpha,w_beta,dt,ssm_a,gate,beta,n_embd,h_v,n_tok);
++        else
++            launch_pdl(gdn_ab_multi_unrolled_kernel<kVerifySegMaxT,8>,dim3(blocks),dim3(64),0,(cudaStream_t)stream,
++                       x,w_alpha,w_beta,dt,ssm_a,gate,beta,n_embd,h_v,n_tok);
++        check("gdn_ab_multi A3B unrolled");
++        return;
++    }
++#endif
+     if (n_embd == 32 * 8 * 10) {   // rows of 2560 take the unrolled kernel (the same bits)
+         if (n_tok <= 4)
+             launch_pdl(gdn_ab_multi_unrolled_kernel<4, 10>, dim3(blocks), dim3(64), 0, (cudaStream_t) stream,
+diff --git a/src/models/qwen4exp/serve/tiers.cpp b/src/models/qwen4exp/serve/tiers.cpp
+--- a/src/models/qwen4exp/serve/tiers.cpp
++++ b/src/models/qwen4exp/serve/tiers.cpp
+@@ -516,6 +516,7 @@
+             cudaEventRecord(adapt_ev, adapt_stream);
+         }
+         xq_stage = 1;
++        xq_stage_round = ba_win;
+     }
+     // 2-tier SSD -> RAM promotion during xq_round (after xq_settle has synced prior copies):
+     // promote hot SSD experts into RAM replacing untouched or colder RAM experts of matching blob size.
+@@ -613,6 +614,40 @@
+             res_upload();
+             ver.dm_fence(adapt_stream);
+         }
++        // Mode 1: use the normal adaptive victim selection and eviction protocol,
++        // but reserve incoming slots for the actual decode PCIe fetch. Missed candidates
++        // are filled by the ordinary copy path at the next deterministic ownership boundary.
++        xq_fetch=false;
++#if BASALT_CUDA_CC == 86
++        if(basalt::core::exp_flag("sm86_adapt_fetch",0)==1 && ver.dm_fetch_available() &&
++           !multi_gpu && !peer.valid() && xpeers.empty() && !pipe_batch_on && !xq.empty()) {
++            const auto& lay=basalt::kernels::cpu::expert_layout();
++            std::vector<unsigned long long> targets((size_t)g.n_layers*g.n_expert,0);
++            std::vector<int32_t> slots;
++            bool valid=true;
++            for(const XSwap& x:xq) {
++                const size_t i=(size_t)x.layer*g.n_expert+x.in;
++                const auto dst=(unsigned long long)xcache.device_slot(x.slot);
++                if(x.p2p || x.promo || i>=targets.size() || targets[i] || !dst || (dst&15) ||
++                   lay.has_per_expert(x.layer) || lay.blob_size(x.layer,x.in)!=lay.blob_bytes(x.layer) ||
++                   lay.blob_bytes(x.layer)%16 || host_res[i]>=0 ||
++                   std::find(slots.begin(),slots.end(),x.slot)!=slots.end()) {valid=false;break;}
++                slots.push_back(x.slot);targets[i]=dst;
++            }
++            if(valid) {
++                std::string err;
++                if(!ver.dm_fetch_arm(targets,err)) {
++                    basalt::log::error("basalt serve","%s",err.c_str());return false;
++                }
++                xq_fetch=true;
++                xq_copy_ok.assign(xq.size(),1);
++                xq_words=false;xq_word_failed=false;
++                if(cudaEventRecord(adapt_ev,adapt_stream)!=cudaSuccess)return false;
++                xq_stage=2;xq_stage_round=ba_win;
++                return true;
++            }
++        }
++#endif
+         bool deferred = false, p2p = false;
+         for (const XSwap& x : xq) {   // stream order keeps each behind its slot's eviction copy
+             std::string perr;
+@@ -717,7 +752,35 @@
+             (void) cudaStreamQuery(adapt_stream);
+         }
+         xq_stage = 2;
++        xq_stage_round = ba_win;
+         return true;
++    }
++    if(xq_fetch) {
++        std::vector<uint32_t> done;
++        std::string err;
++        if(!ver.dm_fetch_finish(done,err)) {
++            basalt::log::error("basalt serve","%s",err.c_str());return false;
++        }
++        const auto& lay=basalt::kernels::cpu::expert_layout();
++        uint64_t admitted=0,bytes_copied=0;
++        for(size_t i=0;i<xq.size();++i) {
++            const XSwap& x=xq[i];
++            const size_t idx=(size_t)x.layer*g.n_expert+x.in;
++            if(idx<done.size() && done[idx]){++admitted;continue;}
++            const auto* b=srcp->blob(x.layer,x.in);
++            const size_t bytes=(size_t)lay.blob_size(x.layer,x.in);
++            if(!b || cudaMemcpyAsync(xcache.device_slot(x.slot),b,bytes,cudaMemcpyHostToDevice,adapt_stream)!=cudaSuccess) {
++                xq_copy_ok[i]=0;
++                basalt::log::warn("basalt serve","ADAPT_FETCH fallback failed at layer %d slot %d",(int)x.layer,(int)x.slot);
++            } else bytes_copied+=bytes;
++        }
++        if(cudaStreamSynchronize(adapt_stream)!=cudaSuccess)return false;
++        if(basalt::core::diagnostics().decode_timing) {
++            adapt_in_bytes.fetch_add(bytes_copied,std::memory_order_relaxed);
++            basalt::log::info("basalt serve","ADAPT_FETCH direct=%llu fallback=%llu",
++                (unsigned long long)admitted,(unsigned long long)(xq.size()-admitted));
++        }
++        xq_fetch=false;
+     }
+     // with the landed words the incoming experts are resident from the next window on while their copies land:
+     // its gate/up launches wait for them, and what needs them done waits in xq_settle

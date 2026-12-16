@@ -32,7 +32,7 @@ Reviewed on 2026-12-16. The following recorded correctness tests were performed 
 - **PASS: 8/8 bitwise comparisons**, four BF16 matrices, T=1..8.
 - Archived record: `01-qsa-quad.log` and combined component status.
 
-### Norm/RoPE and K8V4
+### Norm-RoPE and K8V4
 
 - Patch: [ATTENTION-K8V4.patch](../patches/focused/P5-Decode/Attention-K8V4/ATTENTION-K8V4.patch).
 - Tests: `rope_parity --norm-rope`, `qsa_prompt_attn_parity --k8v4-a3b`.

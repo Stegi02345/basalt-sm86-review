@@ -1,0 +1,9 @@
+*.exe
+*.dll
+*.gguf
+*.basalt
+*.strata
+*.log
+.env
+.env.*
+__pycache__/

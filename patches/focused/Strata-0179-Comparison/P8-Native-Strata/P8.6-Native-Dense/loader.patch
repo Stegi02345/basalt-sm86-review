@@ -1,0 +1,186 @@
+--- /dev/null
++++ b/include/basalt/core/virtual_reads.hpp
+@@ -0,0 +1,28 @@
++// Register only during startup; immutable while Loader workers run.
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <map>
++#include <memory>
++#include <string>
++#include <vector>
++namespace basalt::core {
++struct VirtualReads {
++    struct Span {uint64_t begin,bytes;};
++    std::vector<Span> spans;
++    std::function<bool(uint64_t,void*,size_t)> read;
++    bool intersects(uint64_t off,uint64_t n) const {
++        if(!n)return false;
++        for(auto s:spans)
++            if(off>=s.begin ? off-s.begin<s.bytes : s.begin-off<n)return true;
++        return false;
++    }
++};
++inline std::map<std::string,std::shared_ptr<const VirtualReads>>& virtual_read_registry(){
++    static std::map<std::string,std::shared_ptr<const VirtualReads>> r;return r;
++}
++inline std::shared_ptr<const VirtualReads> virtual_reads(const std::string& path){
++    auto& r=virtual_read_registry();auto it=r.find(path);return it==r.end()?nullptr:it->second;
++}
++}
+--- a/src/core/loader.cpp
++++ b/src/core/loader.cpp
+@@ -1,5 +1,6 @@
+ // src/core/loader.cpp - see loader.hpp.
+ #include "basalt/core/loader.hpp"
++#include "basalt/core/virtual_reads.hpp"
+ 
+ #include "basalt/core/load_progress.hpp"
+ #include "basalt/kernels/f16_bits.hpp"
+@@ -270,6 +271,7 @@
+     int direct = -1;     // reads around the file cache
+     int buffered = -1;   // ordinary reads: the fallback
+     bool owns_buffered = true;
++    std::shared_ptr<const VirtualReads> virtual_source;
+ };
+ 
+ // A staging buffer: read target and, for a conversion, its output; guarded by the copy that last read from it.
+@@ -434,6 +436,7 @@
+                 f.buffered = file.fd;
+                 f.owns_buffered = false;
+             } else {
++                f.virtual_source=virtual_reads(file.path);
+                 f.direct = platform::open_unbuffered(file.path);
+                 f.buffered = platform::open_fd_utf8(file.path);
+             }
+@@ -477,6 +480,10 @@
+ 
+ // `n` bytes of the file at `pos` in `buf` (aligned), the unbuffered way when the file allows it; where they start in `buf`
+ const uint8_t* read_staged(const FileHandle& f, uint8_t* buf, uint64_t pos, uint64_t n, std::atomic<uint64_t>& buffered) {
++    if(f.virtual_source && f.virtual_source->intersects(pos,n)) {
++        if(!f.virtual_source->read(pos,buf,(size_t)n))return nullptr;
++        buffered.fetch_add(n);return buf;
++    }
+     if (f.direct >= 0) {
+         const uint64_t a0 = pos - pos % kAlign, a1 = round_up(pos + n), need = pos + n - a0;
+         uint64_t got = 0;
+@@ -497,6 +504,10 @@
+ 
+ // `n` bytes at `pos` straight into `dst`: all three aligned
+ bool read_direct(const FileHandle& f, uint8_t* dst, uint64_t pos, uint64_t n, std::atomic<uint64_t>& buffered) {
++    if(f.virtual_source && f.virtual_source->intersects(pos,n)) {
++        if(!f.virtual_source->read(pos,dst,(size_t)n))return false;
++        buffered.fetch_add(n);return true;
++    }
+     uint64_t done = 0;
+     if (f.direct >= 0) {
+         while (done < n) {
+--- a/src/core/model_file.cpp
++++ b/src/core/model_file.cpp
+@@ -1,6 +1,7 @@
+ // src/core/model_file.cpp - the .basalt reader, the byte ranges the loaders share, a small JSON parser and the
+ // hc8 table.  Host only.  See the header.
+ #include "basalt/core/model_file.hpp"
++#include "basalt/core/virtual_reads.hpp"
+ 
+ #include "basalt/artifact/gguf_reader.hpp"
+ #include "basalt/platform/file.hpp"
+@@ -69,6 +70,12 @@
+     constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+     if (r.bytes != 0 && (off > r.bytes || n > r.bytes - off)) { err = "read past the end of a section of " + r.path; return false; }
+     if (off > kMaxU64 - r.offset || n > kMaxU64 - (r.offset + off)) { err = "read offset overflows in " + r.path; return false; }
++    if(auto v=virtual_reads(r.path);v && v->intersects(r.offset+off,n)) {
++        if(n>SIZE_MAX || !v->read(r.offset+off,dst,(size_t)n)) {
++            err="native dense read failed at "+std::to_string(r.offset+off);return false;
++        }
++        return true;
++    }
+     constexpr uint64_t kDirectMin = 256ull << 10;
+     if (n >= kDirectMin && pread_direct(r.path, dst, n, r.offset + off)) return true;
+     const int fd = platform::open_fd_utf8(r.path);
+@@ -116,6 +123,7 @@
+     const char* end;
+     const char* begin;
+     std::string err;
++    size_t array_keep=Json::kJsonArrayKeep;
+ 
+     bool fail(const char* what) {
+         if (err.empty()) err = std::string(what) + " at byte " + std::to_string((size_t) (p - begin));
+@@ -258,7 +266,7 @@
+             for (;;) {
+                 Json child;
+                 if (!value(child, depth + 1)) return false;
+-                if (v.items.size() < Json::kJsonArrayKeep) v.items.push_back(std::move(child));
++                if (v.items.size() < array_keep) v.items.push_back(std::move(child));
+                 ++v.count;
+                 ws();
+                 if (p < end && *p == ',') { ++p; continue; }
+@@ -277,13 +285,17 @@
+ 
+ }  // namespace
+ 
+-bool parse_json(const char* text, size_t n, Json& out, std::string& err) {
+-    JsonParser ps{text, text + n, text, {}};
++bool parse_json_with_array_limit(const char* text,size_t n,Json& out,std::string& err,size_t limit) {
++    JsonParser ps{text,text+n,text,{},limit};
+     out = Json{};
+     if (!ps.value(out, 0)) { err = "json: " + ps.err; return false; }
+     ps.ws();
+     if (ps.p != ps.end) { err = "json: trailing data at byte " + std::to_string((size_t) (ps.p - ps.begin)); return false; }
+     return true;
++}
++
++bool parse_json(const char* text,size_t n,Json& out,std::string& err) {
++    return parse_json_with_array_limit(text,n,out,err,Json::kJsonArrayKeep);
+ }
+ 
+ // ================================ the model file ================================
+--- a/include/basalt/core/model_file.hpp
++++ b/include/basalt/core/model_file.hpp
+@@ -78,6 +78,7 @@
+ 
+ /// Parses `text`.  False with `err` (and the position) on a syntax error.
+ bool parse_json(const char* text, size_t n, Json& out, std::string& err);
++bool parse_json_with_array_limit(const char* text,size_t n,Json& out,std::string& err,size_t limit);
+ 
+ class ModelFile {
+ public:
+--- a/src/models/qwen4exp/load/engine_run.cpp
++++ b/src/models/qwen4exp/load/engine_run.cpp
+@@ -1,5 +1,6 @@
+ #if BASALT_CUDA_CC == 86
+ #include "../../../../compat/q4s/engine/include/strata/kernels/q4s_expert.hpp"
++#include "../../../../compat/q4s/q4s_dense_source.hpp"
+ #endif
+ // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
+ #include <cuda_runtime.h>
+@@ -80,6 +81,13 @@
+         if (!external_strata(model_file,"native_strata_trunk",srcs.experts))
+             return fatal_start_error(merr);
+         if (native_strata_trunk) {
++#if BASALT_CUDA_CC == 86
++            if(model_file.meta().get("native_dense_map")) {
++                if(!basalt::compat::register_q4s_dense_source(model_file,srcs.experts,merr))
++                    return fatal_start_error(merr);
++                basalt::log::info("basalt generate","native Strata: direct dense decoder registered");
++            }
++#endif
+             const auto* pr=model_file.meta().get("native_strata_ple");
+             const auto* pp=pr?pr->get("path"):nullptr;
+             const auto* pn=pr?pr->get("bytes"):nullptr;
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -3170,3 +3170,12 @@
+   add_executable(sm86_auto_policy_test tests/kernels/cpu/sm86_auto_policy_test.cpp)
+   basalt_cpu_test(NAME sm86_auto_policy_test COMMAND sm86_auto_policy_test)
+ endif()
++
++if(BASALT_CUDA_CC STREQUAL "86" AND BASALT_MODEL_QWEN4EXP)
++  target_sources(model_qwen4exp_engine PRIVATE compat/q4s/q4s_dense_source.cpp)
++  if(MSVC)
++    set_source_files_properties(compat/q4s/q4s_dense_source.cpp PROPERTIES COMPILE_OPTIONS "/fp:strict")
++  else()
++    set_source_files_properties(compat/q4s/q4s_dense_source.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
++  endif()
++endif()

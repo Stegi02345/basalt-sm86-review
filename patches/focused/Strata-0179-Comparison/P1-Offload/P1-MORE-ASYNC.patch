@@ -1,0 +1,489 @@
+--- a/src/models/qwen4exp/decode/verify/expert_plan.hpp
++++ b/src/models/qwen4exp/decode/verify/expert_plan.hpp
+@@ -26,7 +26,7 @@
+     unsigned long long* stage_src = nullptr;
+     unsigned long long* stage_host = nullptr;
+     cudaStream_t stage_cs = nullptr;
+-    cudaEvent_t stage_fork = nullptr, stage_join = nullptr;
++    cudaEvent_t stage_fork = nullptr, stage_join = nullptr, more_join = nullptr;
+     bool stage_uploaded = false;
+     int vram = -1;   // the VRAM share's kernels (dec_moe_vram's kind; -1 grouped)
+     void* vscr = nullptr;                    ///< its gate/up rows
+--- a/src/models/qwen4exp/decode/verify/expert_resources.cpp
++++ b/src/models/qwen4exp/decode/verify/expert_resources.cpp
+@@ -202,6 +202,13 @@
+             err = "SM86 device staging: alias table or stream allocation failed";
+             return false;
+         }
++#if BASALT_CUDA_CC == 86
++        if(basalt::core::exp_flag("sm86_more",0)==1 &&
++           basalt::core::exp_flag("sm86_pcie_fused",0)==1 &&
++           cudaEventCreateWithFlags(&d->more_join,cudaEventDisableTiming)!=cudaSuccess) {
++            err="SM86 MoRE: event allocation failed";return false;
++        }
++#endif
+         std::memset(d->stage_host, 0, (size_t) LE * 8);
+         basalt::log::info("basalt verify", "SM86 device staging: 64 max-blob slots, live mapped aliases, asynchronous copy");
+     }
+@@ -350,6 +357,7 @@
+     if (d->stage_cs) { cudaStreamSynchronize(d->stage_cs); cudaStreamDestroy(d->stage_cs); }
+     if (d->stage_fork) cudaEventDestroy(d->stage_fork);
+     if (d->stage_join) cudaEventDestroy(d->stage_join);
++    if (d->more_join) cudaEventDestroy(d->more_join);
+     if (d->stage_src) cudaFree(d->stage_src);
+     if (d->stage_host) cudaFreeHost(d->stage_host);
+     if (d->warm != nullptr) {
+--- a/src/models/qwen4exp/decode/verify/lifecycle.cpp
++++ b/src/models/qwen4exp/decode/verify/lifecycle.cpp
+@@ -2,6 +2,7 @@
+ #include "common.hpp"
+ #include "basalt/models/qwen4exp/shape.hpp"
+ #include "expert_plan.hpp"
++#include "sm86_more.hpp"
+ #include "diagnostics.hpp"
+ #include "basalt/core/load_progress.hpp"
+ #include "basalt/models/qwen4exp/decode/verify.hpp"
+@@ -257,7 +258,19 @@
+     shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
+     hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
+     plan_ = b.take<int32_t>((uint64_t) plan_i32_ + 16);
+-    staging_ = b.take<uint8_t>((uint64_t) (basalt::core::exp_flag("sm86_gpu_experts", 0) != 0 ? 64 : kStagingHost) * basalt::kernels::cpu::expert_layout().max_blob);
++    {
++        const uint64_t blob=basalt::kernels::cpu::expert_layout().max_blob;
++        uint64_t bytes=(uint64_t)(basalt::core::exp_flag("sm86_gpu_experts",0)!=0?64:kStagingHost)*blob;
++#if BASALT_CUDA_CC == 86
++        if(g.n_embd==2048 && g.n_ff==512 && g.n_expert==256 && K==8 &&
++           basalt::core::exp_flag("sm86_gpu_experts",0)==1 &&
++           basalt::core::exp_flag("sm86_device_stage",0)==1 &&
++           basalt::core::exp_flag("sm86_pcie_fused",0)==1 &&
++           basalt::core::exp_flag("sm86_more",0)==1)
++            bytes=basalt::kernels::sm86_more_arena_bytes(blob);
++#endif
++        staging_=b.take<uint8_t>(bytes);
++    }
+     hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
+     uint64_t nat_act = (N / 32) * 36, nat_scratch = basalt::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff);
+     for (const auto& f : basalt::kernels::cpu::expert_layout().fmt) {   // the EXL3 types need more of both
+--- a/src/models/qwen4exp/decode/verify/record_moe.cpp
++++ b/src/models/qwen4exp/decode/verify/record_moe.cpp
+@@ -2,6 +2,9 @@
+ #include "basalt/core/diag.hpp"
+ #include "record.hpp"
+ #include "expert_plan.hpp"
++#include "sm86_more.hpp"
++#include "basalt/kernels/bf16_gemv.hpp"
++#include "basalt/models/qwen4exp/kernels/native_router.hpp"
+ #include "basalt/models/qwen4exp/decode/verify.hpp"
+ #include "basalt/models/qwen4exp/decode/native_head.hpp"
+ #include "basalt/platform/compiler.hpp"
+@@ -98,6 +101,12 @@
+         const void* gx = f.gu_act == basalt::kernels::cpu::kNativeActF32 ? (const void*) v_.mixed_ : (const void*) v_.nat_xq_;
+         DmPlan* P = v_.dm_->plan;
+         const bool device_stage = v_.dm_->stage_src != nullptr && cap <= 64;
++        bool more_pending=false;
++        const bool more=device_stage && v_.dm_->more_join && !v_.batch_rec_ &&
++            N==2048 && g.n_ff==512 && g.n_expert==256 && K==8 && n>=2 && n<=8 &&
++            basalt::core::exp_flag("sm86_more",0)==1 &&
++            basalt::core::exp_flag("sm86_pcie_fused",0)==1 &&
++            basalt::core::exp_flag("sm86_gpu_experts",0)==1;
+         if (device_stage) {
+             PdlScope serial(false);
+             if (cudaEventRecord(v_.dm_->stage_fork, cs) != cudaSuccess ||
+@@ -108,9 +117,17 @@
+             // Different layer formats share the already allocated max-blob arena.
+ #if BASALT_CUDA_CC == 86
+             if (basalt::core::exp_flag("sm86_pcie_fused",0)==1) {
++                if(more && l>v_.lb_ && l<=kMoreLastLayer) {
++                    const auto* meta=sm86_more_slot(v_.staging_,lay.max_blob,(int)l);
++                    fetch_rebase_more_sm86(v_.dm_->stage_src+l*g.n_expert,v_.ids_,
++                        P->stage_start,P->stage_dst,&P->stage_count,P->stage_ptr,
++                        v_.staging_,(int64_t)lay.blob_bytes(l),64,meta,
++                        (int64_t)sm86_more_stride(lay.max_blob),(int)l,v_.dm_->stage_cs);
++                } else {
+                 fetch_rebase_sm86(v_.dm_->stage_src+l*g.n_expert,v_.ids_,
+                                   P->stage_start,P->stage_dst,&P->stage_count,P->stage_ptr,
+                                   v_.staging_,(int64_t)lay.blob_bytes(l),64,v_.dm_->stage_cs);
++                }
+                 if(l==v_.lb_) basalt::log::info("basalt verify","SM86 fused PCIe copy/rebase captured T=%d",n);
+             } else
+ #endif
+@@ -123,6 +140,35 @@
+             if (cudaEventRecord(v_.dm_->stage_join, v_.dm_->stage_cs) != cudaSuccess) {
+                 err = "SM86 device staging: join record failed"; return false;
+             }
++#if BASALT_CUDA_CC == 86
++            // Current copy first; main waits for it, not the next prediction.
++            // Ping-pong slots keep l's prefetched bytes alive during l+1 DMA.
++            if(more && l<kMoreLastLayer && l+1<v_.le_) {
++                auto* meta=sm86_more_slot(v_.staging_,lay.max_blob,(int)(l+1));
++                const LayerView nv(wt,l+1);
++                const WeightRef* wr=nv.get("ffn_gate_inp.weight");
++                const int64_t blob=(int64_t)lay.blob_bytes(l+1);
++                const auto mc=v_.dm_->stage_cs;
++                if(wr && wr->resident && wr->data && wr->bytes==uint64_t(2048)*256*2 &&
++                   wr->ne0==2048 && wr->ne1==256 && wr->kind==WeightKind::Bf16InF32 &&
++                   !wr->quantized() && (reinterpret_cast<uintptr_t>(wr->data)&3u)==0 &&
++                   blob>0 && blob%16==0 && !lay.has_per_expert(l+1)) {
++                    if(l==v_.lb_) basalt::log::info("basalt verify","SM86 MoRE next-layer BF16 prediction captured T=%d",n);
++                    bf16_gemv_fp32_mmvf_multi(v_.mixed_,2048,(const uint16_t*)wr->data,meta->logits,256,2048,256,n,mc);
++                    native_router_multi(meta->logits,meta->pred,meta->weights,n,256,8,mc,g.norm_topk);
++                    sm86_more_prepare(meta,meta->pred,n,256,(int)(l+1),v_.dm_->res0+(l+1)*256,
++                                      v_.dm_->stage_src+(l+1)*256,blob,
++                                      (int64_t)sm86_more_stride(lay.max_blob),mc);
++                } else if(cudaMemsetAsync(meta,0xff,sizeof(*meta),mc)!=cudaSuccess) {
++                    err="SM86 MoRE: invalidate prediction failed";return false;
++                }
++                if(cudaEventRecord(v_.dm_->more_join,mc)!=cudaSuccess) {
++                    err="SM86 MoRE: prediction event failed";return false;
++                }
++                more_pending=true;
++
++            }
++#endif
+         }
+         // the next GDN layer's commit (and later ones while this layer waits for the CPU), and the next layer's
+         // projection weights into L2 while this layer's combine waits
+@@ -211,6 +257,10 @@
+             native_expert_grouped(L, P->stage_ptr, P->stage_start, &P->stage_count,
+                                    P->stage_dst, P->stage_tok, cap, cap, gx,
+                                    v_.hit_scratch_, parts_out, cs, kPcieGroupRowsHost);
++            // Join before the next layer overwrites mixed_.
++            if(more_pending && cudaStreamWaitEvent(cs,v_.dm_->more_join,0)!=cudaSuccess) {
++                err="SM86 MoRE: lookahead join failed";return false;
++            }
+         }
+         if (hybrid) {
+             // The ring is already published; the CPU chooses only misses.
+--- /dev/null
++++ b/src/models/qwen4exp/decode/verify/sm86_more.hpp
+@@ -0,0 +1,26 @@
++// SM86 native-IQ adaptation of Strata 0.1.79 MoRE (04bc7e159).
++#pragma once
++#include <cstdint>
++namespace basalt::kernels {
++constexpr int kMoreSlots=4, kMoreExperts=256, kMoreTokens=8, kMoreLastLayer=24;
++struct alignas(16) Sm86MoreMeta {
++    int layer,count;
++    int64_t blob;
++    int ids[kMoreSlots];
++    unsigned long long sources[kMoreSlots];
++    float logits[kMoreTokens*kMoreExperts];
++    int32_t pred[kMoreTokens*8];
++    float weights[kMoreTokens*8];
++};
++static_assert(sizeof(Sm86MoreMeta)%16==0);
++inline uint64_t sm86_more_stride(uint64_t blob) {return (blob+15u)&~uint64_t(15);}
++inline uint64_t sm86_more_offset(uint64_t blob) {return sm86_more_stride(64*blob);}
++inline uint64_t sm86_more_slot_bytes(uint64_t blob) {return sizeof(Sm86MoreMeta)+kMoreSlots*sm86_more_stride(blob);}
++inline uint64_t sm86_more_arena_bytes(uint64_t blob) {return sm86_more_offset(blob)+2*sm86_more_slot_bytes(blob);}
++inline Sm86MoreMeta* sm86_more_slot(uint8_t* base,uint64_t blob,int layer) {
++    return reinterpret_cast<Sm86MoreMeta*>(base+sm86_more_offset(blob)+(layer&1)*sm86_more_slot_bytes(blob));
++}
++void sm86_more_prepare(Sm86MoreMeta*,const int32_t*,int,int,int,const int32_t*,const unsigned long long*,int64_t,int64_t,void*);
++void fetch_rebase_more_sm86(const unsigned long long*,const int32_t*,const int32_t*,const int32_t*,const int32_t*,
++                            unsigned long long*,uint8_t*,int64_t,int,const Sm86MoreMeta*,int64_t,int,void*);
++}
+--- a/src/models/qwen4exp/kernels/verify_kernels.cu
++++ b/src/models/qwen4exp/kernels/verify_kernels.cu
+@@ -5,6 +5,7 @@
+ #include "basalt/core/device_copy.hpp"
+ #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+ #include "resident_plan.cuh"
++#include "../decode/verify/sm86_more.hpp"
+ #include "basalt/kernels/gdn_commit.cuh"
+ #include "basalt/kernels/wait_abort.hpp"
+ #include "basalt/kernels/dp4a.hpp"
+@@ -774,20 +775,34 @@
+ // entries, NOT stage_ptr. Only one CTA per group publishes the destination.
+ // All copying CTAs may run in any order: the main stream joins the copy
+ // stream before its first read of stage_ptr or staging bytes.
++template<bool MORE>
+ __global__ void fetch_rebase_sm86_kernel(const unsigned long long* __restrict__ aliases,
+                                          const int32_t* __restrict__ ids,
+                                          const int32_t* __restrict__ starts,
+                                          const int32_t* __restrict__ entries,
+                                          const int32_t* __restrict__ n,
+                                          unsigned long long* __restrict__ ptr,
+-                                         uint4* __restrict__ dst,long long per) {
++                                         uint4* __restrict__ dst,long long per,
++                                         const Sm86MoreMeta* meta,long long slot_stride,int layer) {
+     const int count=*n;
+     if(count<=0)return;
+     const unsigned groups=(unsigned)count;
+     const unsigned group=blockIdx.x%groups;
+     const unsigned tile=blockIdx.x/groups;
+     const unsigned tiles=(gridDim.x-1-group)/groups+1;
+-    const unsigned long long address=aliases[ids[entries[starts[group]]]];
++    const int eid=ids[entries[starts[group]]];
++    const unsigned long long address=aliases[eid];
++    if constexpr(MORE) {
++        if(meta && meta->layer==layer && meta->blob==per*16) {
++            for(int j=0;j<kMoreSlots;++j) {
++                if(j<meta->count && meta->ids[j]==eid && meta->sources[j]==address && address!=0) {
++                    if(tile==0 && threadIdx.x==0)
++                        ptr[group]=(unsigned long long)((const uint8_t*)meta+sizeof(Sm86MoreMeta)+(long long)j*slot_stride);
++                    return;
++                }
++            }
++        }
++    }
+     const uint4* __restrict__ from=reinterpret_cast<const uint4*>(address);
+     uint4* __restrict__ to=dst+(long long)group*per;
+     const long long stride=(long long)tiles*blockDim.x;
+@@ -795,7 +810,32 @@
+         to[i]=from[i];
+     if(tile==0 && threadIdx.x==0) ptr[group]=reinterpret_cast<unsigned long long>(to);
+ }
+-
++__global__ void sm86_more_select(Sm86MoreMeta* m,const int32_t* pred,int n,int ne,int layer,
++                                const int32_t* res,const unsigned long long* aliases,long long blob) {
++    __shared__ int rank[256];
++    const int e=threadIdx.x;
++    int hits=0;
++    if(e<ne && res[e]<0 && aliases[e] && !(aliases[e]&15ull))
++        for(int i=0;i<n*8;++i) hits+=pred[i]==e;
++    rank[e]=hits>=2?hits*256+(255-e):0;
++    __syncthreads();
++    if(e==0) {
++        m->layer=layer;m->blob=blob;m->count=0;
++        for(int j=0;j<kMoreSlots;++j) {
++            int best=0,id=-1;
++            for(int i=0;i<ne;++i) if(rank[i]>best){best=rank[i];id=i;}
++            if(id<0)break;
++            rank[id]=0;m->ids[j]=id;m->sources[j]=aliases[id];++m->count;
++        }
++    }
++}
++__global__ void sm86_more_copy(Sm86MoreMeta* m,long long per,long long stride) {
++    const int slot=blockIdx.x/32,tile=blockIdx.x%32;
++    if(slot>=m->count)return;
++    const auto* src=(const uint4*)m->sources[slot];
++    auto* dst=(uint4*)((uint8_t*)m+sizeof(Sm86MoreMeta)+(long long)slot*stride);
++    for(long long i=(long long)tile*256+threadIdx.x;i<per;i+=32*256) dst[i]=src[i];
++}
+ #endif
+ __global__ void publish_staged_kinds_kernel(int32_t* kind, int32_t* cpu_count, const int32_t* dst,
+                                              const int32_t* entries, int cap) {
+@@ -902,12 +942,48 @@
+        cap<1 || cap>64 || blob_bytes<=0 || blob_bytes%16 || (reinterpret_cast<uintptr_t>(dst)&15u)) {
+         basalt::log::error("basalt","fetch_rebase_sm86: invalid staging arguments");std::exit(1);
+     }
+-    fetch_rebase_sm86_kernel<<<48*8,256,0,(cudaStream_t)stream>>>(
+-        aliases,ids,starts,entries,n,ptr,(uint4*)dst,(long long)(blob_bytes/16));
++    fetch_rebase_sm86_kernel<false><<<48*8,256,0,(cudaStream_t)stream>>>(
++        aliases,ids,starts,entries,n,ptr,(uint4*)dst,(long long)(blob_bytes/16),nullptr,0,-1);
+     check("fetch_rebase_sm86");
+ #else
+     (void)aliases;(void)ids;(void)starts;(void)entries;(void)n;(void)ptr;(void)dst;(void)blob_bytes;(void)cap;(void)stream;
+     basalt::log::error("basalt","fetch_rebase_sm86: SM86 only");std::exit(1);
++#endif
++}
++
++
++void sm86_more_prepare(Sm86MoreMeta* m,const int32_t* pred,int n,int ne,int layer,
++                       const int32_t* res,const unsigned long long* aliases,
++                       int64_t blob,int64_t stride,void* stream) {
++#if BASALT_CUDA_CC == 86
++    if(!m || !pred || !res || !aliases || !stream || n<2 || n>8 || ne<1 || ne>256 ||
++       blob<=0 || blob%16 || stride<blob || stride%16 || (reinterpret_cast<uintptr_t>(m)&15u)) {
++        basalt::log::error("basalt","invalid MoRE prefetch geometry");std::exit(1);
++    }
++    const auto st=(cudaStream_t)stream;
++    sm86_more_select<<<1,256,0,st>>>(m,pred,n,ne,layer,res,aliases,blob);
++    sm86_more_copy<<<kMoreSlots*32,256,0,st>>>(m,blob/16,stride);
++    check("sm86_more_prepare");
++#else
++    (void)m;(void)pred;(void)n;(void)ne;(void)layer;(void)res;(void)aliases;(void)blob;(void)stride;(void)stream;
++    basalt::log::error("basalt","MoRE prefetch is SM86 only");std::exit(1);
++#endif
++}
++void fetch_rebase_more_sm86(const unsigned long long* aliases,const int32_t* ids,const int32_t* starts,
++                            const int32_t* entries,const int32_t* n,unsigned long long* ptr,uint8_t* dst,
++                            int64_t blob,int cap,const Sm86MoreMeta* meta,int64_t stride,int layer,void* stream) {
++#if BASALT_CUDA_CC == 86
++    if(!aliases || !ids || !starts || !entries || !n || !ptr || !dst || !meta || !stream ||
++       cap<1 || cap>64 || blob<=0 || blob%16 || stride<blob || stride%16 ||
++       (reinterpret_cast<uintptr_t>(dst)&15u) || (reinterpret_cast<uintptr_t>(meta)&15u)) {
++        basalt::log::error("basalt","invalid MoRE stage geometry");std::exit(1);
++    }
++    fetch_rebase_sm86_kernel<true><<<48*8,256,0,(cudaStream_t)stream>>>(
++        aliases,ids,starts,entries,n,ptr,(uint4*)dst,blob/16,meta,stride,layer);
++    check("fetch_rebase_more_sm86");
++#else
++    (void)aliases;(void)ids;(void)starts;(void)entries;(void)n;(void)ptr;(void)dst;(void)blob;(void)cap;(void)meta;(void)stride;(void)layer;(void)stream;
++    basalt::log::error("basalt","MoRE staging is SM86 only");std::exit(1);
+ #endif
+ }
+ 
+--- a/src/models/qwen4exp/serve/batch.cpp
++++ b/src/models/qwen4exp/serve/batch.cpp
+@@ -98,7 +98,24 @@
+         {
+             if (xq_stage != 0) {
+                 const int was = xq_stage;
+-                ok = xq_advance(true);
++                // Keep the existing demotion/promotion ownership protocol.
++                // In the non-reproducible solo strict stage route, allow
++                // another window while DMA is still in flight.
++                bool ready=true;
++#if BASALT_CUDA_CC == 86
++                const bool async_poll=basalt::core::exp_flag("sm86_async_elastic",0)==1 &&
++                    basalt::core::exp_flag("sm86_device_stage",0)==1 &&
++                    basalt::core::exp_flag("sm86_gpu_experts",0)==1 &&
++                    !o.reproducible && running==1 && !multi_gpu && !peer.valid() &&
++                    xpeers.empty() && !pipe_batch_on;
++                if(async_poll) {
++                    // ba_join above guarantees the event has been recorded.
++                    const cudaError_t q=cudaEventQuery(adapt_ev);
++                    if(q==cudaErrorNotReady) ready=false;
++                    else if(q!=cudaSuccess) {e=std::string("adaptive event query: ")+cudaGetErrorString(q);return false;}
++                }
++#endif
++                if(ready) ok=xq_advance(true);
+                 // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
+                 // for them while the worker runs them
+                 if (ok && was == 1 && xq_stage == 2) {
+@@ -116,7 +133,7 @@
+                         ba_job = true;
+                     }
+                 }
+-                acted = true;
++                acted = ready;
+             } else if (ba_win % o.adapt_every == 0) {
+                 const int64_t np0 = xq_noplace;
+                 ok = xq_round();
+--- a/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
++++ b/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
+@@ -49,6 +49,7 @@
+ #include <vector>
+ 
+ namespace basalt::kernels { void fetch_rebase_sm86(const unsigned long long*,const int32_t*,const int32_t*,const int32_t*,const int32_t*,unsigned long long*,uint8_t*,int64_t,int,void*); }
++#include "../../../../src/models/qwen4exp/decode/verify/sm86_more.hpp"
+ namespace K = basalt::kernels;
+ 
+ namespace {
+@@ -583,7 +584,7 @@
+ 
+ }  // namespace
+ 
+-static int stage_sm86_test(bool direct, bool fused=false) {
++static int stage_sm86_test(bool direct, bool fused=false, bool more=false) {
+     auto mark = [](const char* phase) { std::fprintf(stderr, "[stage] %s\n", phase); std::fflush(stderr); };
+     auto bounded_sync = [&](cudaStream_t stream, const char* phase) {
+         mark(phase);
+@@ -613,6 +614,9 @@
+     auto* res=dmal<int32_t>(E);
+     mark("allocate aliases");
+     auto* aliases=dmal<unsigned long long>(E);
++    auto* predicted=more?dmal<int32_t>(Count):nullptr;
++    auto* pred_alias=more?dmal<unsigned long long>(E):nullptr;
++    auto* meta=more?reinterpret_cast<K::Sm86MoreMeta*>(dmal<uint8_t>(K::sm86_more_slot_bytes(stride)+256)):nullptr;
+     mark("allocate x");
+     auto* x=dmal<float>(T*N);
+     mark("allocate xq");
+@@ -651,7 +655,12 @@
+             mark("fork");
+             ck(cudaEventRecord(fork,main_cs),"stage fork");
+             ck(cudaStreamWaitEvent(copy_cs,fork,0),"stage copy wait");
+-            if(fused) {
++            if(more) {
++                K::sm86_more_prepare(meta,predicted,T,E,7,res,pred_alias,blob,stride,copy_cs);
++                K::fetch_rebase_more_sm86(aliases,ids,plan->stage_start,plan->stage_dst,&plan->stage_count,
++                                        plan->stage_ptr,stage,blob,64,meta,stride,7,copy_cs);
++                if(direct) bounded_sync(copy_cs,"MoRE fetch complete");
++            } else if(fused) {
+                 mark("fused fetch/rebase");
+                 K::fetch_rebase_sm86(aliases,ids,plan->stage_start,plan->stage_dst,&plan->stage_count,
+                                     plan->stage_ptr,stage,blob,64,copy_cs);
+@@ -688,6 +697,19 @@
+                 ha[e]=(unsigned long long)(mapped+(size_t)(rep%2*E+e)*stride);
+             }
+             if(rep==0) ha[61]=0;
++            std::vector<int32_t> hp(Count);
++            auto pa=ha;
++            std::vector<int> chosen;
++            if(more) {
++                for(int i=0;i<Count;++i) hp[i]=(i%8+(rep==1?32:rep==4?4:0))%E;
++                // Simulate alias relocation between prediction and consumption.
++                if(rep==3) for(int e=0;e<E;++e) pa[e]=(unsigned long long)(mapped+(size_t)((1-rep%2)*E+e)*stride);
++                for(int e=0;e<E && chosen.size()<K::kMoreSlots;++e)
++                    if(hr[e]<0 && pa[e] && std::count(hp.begin(),hp.end(),e)>=2) chosen.push_back(e);
++                ck(cudaMemcpyAsync(predicted,hp.data(),Count*4,cudaMemcpyHostToDevice,main_cs),"predict ids");
++                ck(cudaMemcpyAsync(pred_alias,pa.data(),E*8,cudaMemcpyHostToDevice,main_cs),"predict aliases");
++                ck(cudaMemsetAsync(meta,0xa5,K::sm86_more_slot_bytes(stride)+256,main_cs),"poison prediction");
++            }
+             ck(cudaMemcpyAsync(ids,hi.data(),Count*4,cudaMemcpyHostToDevice,main_cs),"ids");
+             ck(cudaMemcpyAsync(res,hr.data(),E*4,cudaMemcpyHostToDevice,main_cs),"res");
+             ck(cudaMemcpyAsync(aliases,ha.data(),E*8,cudaMemcpyHostToDevice,main_cs),"alias relocation");
+@@ -722,20 +744,45 @@
+             errors+=h.stage_start[h.stage_count]!=staged;
+             mark("download staged bytes");
+             auto bytes=down(stage,(size_t)h.stage_count*blob);
++            int prefetched=0;
++            if(more) {
++                const auto m=down(meta,1)[0];
++                errors+=m.layer!=7 || m.blob!=blob || m.count!=(int)chosen.size();
++                for(size_t j=0;j<chosen.size();++j)
++                    errors+=m.ids[j]!=chosen[j] || m.sources[j]!=pa[chosen[j]];
++                auto guard=down((uint8_t*)meta+K::sm86_more_slot_bytes(stride),256);
++                for(auto v:guard)errors+=v!=0xa5;
++            }
+             for(int q=0;q<h.stage_count;++q){
+-                errors+=h.stage_ptr[q]!=(unsigned long long)(stage+(size_t)q*blob);
++
+                 int start=h.stage_start[q],end=h.stage_start[q+1];
+                 if(start<0||end>Count||start>=end){++errors;continue;}
+                 const int first=h.stage_dst[start];
+                 if(first<0||first>=Count){++errors;continue;}
+                 const int e=hi[first];
++                uint8_t* expected=stage+(size_t)q*blob;
++                if(more) {
++                    auto it=std::find(chosen.begin(),chosen.end(),e);
++                    if(it!=chosen.end() && pa[e]==ha[e]) {
++                        expected=(uint8_t*)meta+sizeof(K::Sm86MoreMeta)+(it-chosen.begin())*stride;
++                        ++prefetched;
++                        auto untouched=down(stage+(size_t)q*blob,blob);
++                        for(auto v:untouched) if(v!=0xa5){++errors;break;}
++                    }
++                }
++                errors+=h.stage_ptr[q]!=(unsigned long long)expected;
+                 for(int j=start;j<end;++j){
+                     int i=h.stage_dst[j];
+                     if(i<0||i>=Count){++errors;continue;}
+                     ++entry[i];errors+=hi[i]!=e||h.stage_tok[j]!=i/Kpick;
+                 }
++                if(more) {
++                    auto actual=down(expected,blob);
++                    errors+=std::memcmp(actual.data(),host+(size_t)(rep%2*E+e)*stride,blob)!=0;
++                } else {
+                 errors+=std::memcmp(bytes.data()+(size_t)q*blob,
+                     host+(size_t)(rep%2*E+e)*stride,blob)!=0;
++                }
+             }
+             for(int i=0;i<Count;++i)errors+=entry[i]!=(h.kind[i]==1?1:0);
+             if(fused) {
+@@ -746,6 +793,7 @@
+                 for(auto v:guard)errors+=v!=0xa5;
+                 for(auto v:end_guard)errors+=v!=0xa5;
+             }
++            if(more) std::printf("MoRE actual prefetched=%d/%d predicted=%zu\n",prefetched,h.stage_count,chosen.size());
+             std::printf("device stage: blob=%d replay=%d groups=%d entries=%d CPU=%d errors=%zu\n",
+                 blob,rep,h.stage_count,staged,cpu,errors);
+         }
+@@ -755,6 +803,7 @@
+     ck(cudaEventDestroy(fork),"destroy fork");ck(cudaEventDestroy(join),"destroy join");
+     ck(cudaStreamDestroy(main_cs),"destroy main");ck(cudaStreamDestroy(copy_cs),"destroy copy");
+     for(void* p:{(void*)ids,(void*)res,(void*)aliases,(void*)x,(void*)xq,(void*)plan,(void*)stage,(void*)resident})ck(cudaFree(p),"free");
++    if(more){ck(cudaFree(predicted),"free predictions");ck(cudaFree(pred_alias),"free predicted aliases");ck(cudaFree(meta),"free meta");}
+     ck(cudaFreeHost(host),"free host");
+     std::fprintf(stderr,"[stage] DONE errors=%zu\n",errors);
+     return errors?1:0;
+@@ -763,6 +812,8 @@
+ int main(int argc, char** argv) {
+     setvbuf(stdout, nullptr, _IONBF, 0);
+     setvbuf(stderr, nullptr, _IONBF, 0);
++    if (argc == 2 && std::strcmp(argv[1], "--stage-sm86-more") == 0) return stage_sm86_test(false,true,true);
++    if (argc == 2 && std::strcmp(argv[1], "--stage-sm86-more-direct") == 0) return stage_sm86_test(true,true,true);
+     if (argc == 2 && std::strcmp(argv[1], "--stage-sm86-fused") == 0) return stage_sm86_test(false,true);
+     if (argc == 2 && std::strcmp(argv[1], "--stage-sm86-fused-direct") == 0) return stage_sm86_test(true,true);
+     if (argc == 2 && std::strcmp(argv[1], "--stage-sm86") == 0) return stage_sm86_test(false);

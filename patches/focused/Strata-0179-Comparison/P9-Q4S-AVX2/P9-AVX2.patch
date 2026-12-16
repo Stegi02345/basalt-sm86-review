@@ -1,0 +1,520 @@
+--- /dev/null
++++ b/compat/q4s/engine/src/kernels/cpu/q4s_avx2.cpp
+@@ -0,0 +1,132 @@
++// src/kernels/cpu/q4s_avx2.cpp - the AVX2 + FMA + F16C tier of the Q4S (.strata S_K) expert rows of the CPU pool (q4s_cpu_kern.hpp).
++//
++// The only Q4S file compiled with -mavx2 -mfma -mf16c (/arch:AVX2 on MSVC, clang-cl and icx; cmake/backends/cpu.cmake), so it holds
++// nothing but the two kernels (#795): internal linkage for every helper, no STL, no shared inline function (the superblock geometry
++// comes in as arguments), no static initialiser.  q4s_cpu.cpp calls them only after cpu_avx2_ok().
++//
++// Arithmetic: q4_moe_cpu.cpp's scalar dot_row bit for bit (q4s_layout_cpu_test): the same per-superblock FMA chain in the same order
++// and the same 0-ULP butterfly reduction; contraction is off for this file, so every multiply-add is the one written.
++#include "q4s_cpu_kern.hpp"
++
++#include <immintrin.h>
++
++#include <cstddef>
++#include <cstdint>
++
++namespace strata::kernels::cpu::q4s {
++
++namespace {
++#include "q4s_unpack.inl"
++}  // namespace
++
++void avx2_transpose_vec(const float* src, int K, float* dst) {
++    const int nsb = K >> 8;
++    for (int sb = 0; sb < nsb; ++sb) {
++        const float* s = src + sb * 256;
++        float* d = dst + sb * 256;
++        for (int b = 0; b < 4; ++b) {
++            const float* p = s + b * 64;
++            __m256 r0 = _mm256_loadu_ps(p + 0);
++            __m256 r1 = _mm256_loadu_ps(p + 8);
++            __m256 r2 = _mm256_loadu_ps(p + 16);
++            __m256 r3 = _mm256_loadu_ps(p + 24);
++            __m256 r4 = _mm256_loadu_ps(p + 32);
++            __m256 r5 = _mm256_loadu_ps(p + 40);
++            __m256 r6 = _mm256_loadu_ps(p + 48);
++            __m256 r7 = _mm256_loadu_ps(p + 56);
++            __m256 t0 = _mm256_unpacklo_ps(r0, r1);
++            __m256 t1 = _mm256_unpackhi_ps(r0, r1);
++            __m256 t2 = _mm256_unpacklo_ps(r2, r3);
++            __m256 t3 = _mm256_unpackhi_ps(r2, r3);
++            __m256 t4 = _mm256_unpacklo_ps(r4, r5);
++            __m256 t5 = _mm256_unpackhi_ps(r4, r5);
++            __m256 t6 = _mm256_unpacklo_ps(r6, r7);
++            __m256 t7 = _mm256_unpackhi_ps(r6, r7);
++            __m256 u0 = _mm256_shuffle_ps(t0, t2, 0x44);
++            __m256 u1 = _mm256_shuffle_ps(t0, t2, 0xEE);
++            __m256 u2 = _mm256_shuffle_ps(t1, t3, 0x44);
++            __m256 u3 = _mm256_shuffle_ps(t1, t3, 0xEE);
++            __m256 u4 = _mm256_shuffle_ps(t4, t6, 0x44);
++            __m256 u5 = _mm256_shuffle_ps(t4, t6, 0xEE);
++            __m256 u6 = _mm256_shuffle_ps(t5, t7, 0x44);
++            __m256 u7 = _mm256_shuffle_ps(t5, t7, 0xEE);
++            _mm256_store_ps(d + 0 * 32 + b * 8, _mm256_permute2f128_ps(u0, u4, 0x20));
++            _mm256_store_ps(d + 1 * 32 + b * 8, _mm256_permute2f128_ps(u1, u5, 0x20));
++            _mm256_store_ps(d + 2 * 32 + b * 8, _mm256_permute2f128_ps(u2, u6, 0x20));
++            _mm256_store_ps(d + 3 * 32 + b * 8, _mm256_permute2f128_ps(u3, u7, 0x20));
++            _mm256_store_ps(d + 4 * 32 + b * 8, _mm256_permute2f128_ps(u0, u4, 0x31));
++            _mm256_store_ps(d + 5 * 32 + b * 8, _mm256_permute2f128_ps(u1, u5, 0x31));
++            _mm256_store_ps(d + 6 * 32 + b * 8, _mm256_permute2f128_ps(u2, u6, 0x31));
++            _mm256_store_ps(d + 7 * 32 + b * 8, _mm256_permute2f128_ps(u3, u7, 0x31));
++        }
++    }
++}
++
++void avx2_dot_rows(int code, int sbb, float half, const uint8_t* wbase, int r0, int r1, int nsb, const float* const* x_t_ptrs,
++                   int nt, const strata::q4lite::cpu::Rdna23Tables& tab, const uint8_t* e8p, float* out_base, int out_stride,
++                   int out_row_base) {
++    const size_t row_bytes = static_cast<size_t>(nsb) * static_cast<size_t>(sbb);
++    const bool has_half = (half != 0.0f);
++    const __m256 vhalf = _mm256_set1_ps(half);
++
++    alignas(32) int32_t qt[8][32];
++    __m256 acc[16][4];
++
++    for (int r = r0; r < r1; ++r) {
++        const uint8_t* row = wbase + static_cast<size_t>(r) * row_bytes;
++        for (int t = 0; t < nt; ++t) {
++            acc[t][0] = _mm256_setzero_ps();
++            acc[t][1] = _mm256_setzero_ps();
++            acc[t][2] = _mm256_setzero_ps();
++            acc[t][3] = _mm256_setzero_ps();
++        }
++        for (int sb = 0; sb < nsb; ++sb) {
++            const uint8_t* blk = row + static_cast<size_t>(sb) * static_cast<size_t>(sbb);
++            const uint16_t dh = static_cast<uint16_t>(blk[0] | (blk[1] << 8));
++            const float D = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(dh))));
++            const __m256 eff[4] = {
++                _mm256_set1_ps(D * tab.div255[blk[2]]),
++                _mm256_set1_ps(D * tab.div255[blk[3]]),
++                _mm256_set1_ps(D * tab.div255[blk[4]]),
++                _mm256_set1_ps(D * tab.div255[blk[5]]),
++            };
++            q4s_unpack_sb_transposed(code, blk + 6, tab, e8p, qt);
++
++            __m256 qf[4][8];
++            for (int g = 0; g < 4; ++g) {
++                for (int j = 0; j < 8; ++j) {
++                    __m256 v = _mm256_cvtepi32_ps(_mm256_load_si256(reinterpret_cast<const __m256i*>(&qt[j][g * 8])));
++                    if (has_half) v = _mm256_sub_ps(v, vhalf);
++                    qf[g][j] = v;
++                }
++            }
++            const int sb_off = sb * 256;
++            for (int t = 0; t < nt; ++t) {
++                const float* xt = x_t_ptrs[t] + sb_off;
++                for (int g = 0; g < 4; ++g) {
++                    __m256 s = _mm256_setzero_ps();
++                    s = _mm256_fmadd_ps(qf[g][0], _mm256_load_ps(xt + 0 * 32 + g * 8), s);
++                    s = _mm256_fmadd_ps(qf[g][1], _mm256_load_ps(xt + 1 * 32 + g * 8), s);
++                    s = _mm256_fmadd_ps(qf[g][2], _mm256_load_ps(xt + 2 * 32 + g * 8), s);
++                    s = _mm256_fmadd_ps(qf[g][3], _mm256_load_ps(xt + 3 * 32 + g * 8), s);
++                    s = _mm256_fmadd_ps(qf[g][4], _mm256_load_ps(xt + 4 * 32 + g * 8), s);
++                    s = _mm256_fmadd_ps(qf[g][5], _mm256_load_ps(xt + 5 * 32 + g * 8), s);
++                    s = _mm256_fmadd_ps(qf[g][6], _mm256_load_ps(xt + 6 * 32 + g * 8), s);
++                    s = _mm256_fmadd_ps(qf[g][7], _mm256_load_ps(xt + 7 * 32 + g * 8), s);
++                    acc[t][g] = _mm256_fmadd_ps(eff[g], s, acc[t][g]);
++                }
++            }
++        }
++        for (int t = 0; t < nt; ++t) {
++            const __m256 v16_lo = _mm256_add_ps(acc[t][0], acc[t][2]);
++            const __m256 v16_hi = _mm256_add_ps(acc[t][1], acc[t][3]);
++            const __m256 v8 = _mm256_add_ps(v16_lo, v16_hi);
++            const __m128 v4 = _mm_add_ps(_mm256_castps256_ps128(v8), _mm256_extractf128_ps(v8, 1));
++            const __m128 v2 = _mm_add_ps(v4, _mm_movehl_ps(v4, v4));
++            const __m128 v1 = _mm_add_ss(v2, _mm_shuffle_ps(v2, v2, 1));
++            out_base[static_cast<size_t>(t) * out_stride + (r - out_row_base)] = _mm_cvtss_f32(v1);
++        }
++    }
++}
++
++}  // namespace strata::kernels::cpu::q4s
+--- /dev/null
++++ b/compat/q4s/engine/src/kernels/cpu/q4s_cpu_kern.hpp
+@@ -0,0 +1,23 @@
++// src/kernels/cpu/q4s_cpu_kern.hpp - the Q4S (.strata S_K) row kernels of the CPU pool's wider x86 tiers, as plain functions.
++//
++// q4s_cpu.cpp (baseline ISA: the CPU check, the tables, the NEON and scalar tiers, the batching) calls them only after its CPU
++// check.  q4s_avx2.cpp is compiled for AVX2 + FMA + F16C (/arch:AVX2 on MSVC-style compilers); the AVX-512 tier is q4lite's own
++// q4_moe_cpu_rdna23_avx512.cpp (q4_moe_cpu_rdna23_kern.hpp).  #795: those files hold no STL, no shared inline function and no
++// static initialiser.  Contraction is off on all of them, so every tier is q4_moe_cpu.cpp's scalar expert bit for bit.
++#pragma once
++
++#include <cstdint>
++
++#include "q4_moe_cpu_rdna23_kern.hpp"   // Rdna23Tables, r23_avx512_transpose_vec, r23_avx512_dot_rows
++
++namespace strata::kernels::cpu::q4s {
++
++/// x[K] (K % 256 == 0) into the per-superblock transposed layout x_T[j][l] = x[8 l + j]; dst 32-byte aligned
++void avx2_transpose_vec(const float* src, int K, float* dst);
++/// out_base[t * out_stride + (r - out_row_base)] = row r of the code-`code` matrix at wbase . x_t_ptrs[t], rows [r0, r1), nt <= 16
++/// tokens.  `sbb` = the code's superblock bytes, `half` = its offset (sk_half), `e8p` = the E8P codebook (code 7).
++void avx2_dot_rows(int code, int sbb, float half, const uint8_t* wbase, int r0, int r1, int nsb, const float* const* x_t_ptrs,
++                   int nt, const strata::q4lite::cpu::Rdna23Tables& tab, const uint8_t* e8p, float* out_base, int out_stride,
++                   int out_row_base);
++
++}  // namespace strata::kernels::cpu::q4s
+--- /dev/null
++++ b/compat/q4s/engine/src/kernels/cpu/q4s_unpack.inl
+@@ -0,0 +1,104 @@
++// src/kernels/cpu/q4s_unpack.inl - one Q4S superblock's 256 codes, transposed (qt[j][l] = code of weight 8 l + j), included by
++// q4s_cpu.cpp and q4s_avx2.cpp.  `static`: each file gets its own copy (internal linkage, no COMDAT a wide-ISA file could hand to
++// the baseline callers, #795).  Integer only.  `e8p` is the E8P codebook (256 x 8 magnitudes, code 7); never null.
++
++static void q4s_unpack_sb_transposed(int code, const uint8_t* pl, const strata::q4lite::cpu::Rdna23Tables& tab,
++                                     const uint8_t* e8p, int32_t qt[8][32]) {
++    switch (code) {
++    case 1: {
++        int8_t tmp[260];
++        for (int k = 0; k < 52; ++k) {
++            const uint64_t v = tab.s15_u64[pl[k]];
++            tmp[5 * k + 0] = static_cast<int8_t>(v & 0xFFu);
++            tmp[5 * k + 1] = static_cast<int8_t>((v >> 8) & 0xFFu);
++            tmp[5 * k + 2] = static_cast<int8_t>((v >> 16) & 0xFFu);
++            tmp[5 * k + 3] = static_cast<int8_t>((v >> 24) & 0xFFu);
++            tmp[5 * k + 4] = static_cast<int8_t>((v >> 32) & 0xFFu);
++        }
++        for (int l = 0; l < 32; ++l) {
++            const int8_t* p = tmp + 8 * l;
++            for (int j = 0; j < 8; ++j) qt[j][l] = static_cast<int32_t>(p[j]);
++        }
++        break;
++    }
++    case 2:
++        for (int l = 0; l < 32; ++l) {
++            const uint8_t b0 = pl[2 * l], b1 = pl[2 * l + 1];
++            qt[0][l] = b0 & 3;         qt[1][l] = (b0 >> 2) & 3;
++            qt[2][l] = (b0 >> 4) & 3;  qt[3][l] = (b0 >> 6) & 3;
++            qt[4][l] = b1 & 3;         qt[5][l] = (b1 >> 2) & 3;
++            qt[6][l] = (b1 >> 4) & 3;  qt[7][l] = (b1 >> 6) & 3;
++        }
++        break;
++    case 3:
++        for (int l = 0; l < 32; ++l) {
++            const uint8_t b0 = pl[2 * l], b1 = pl[2 * l + 1], hi = pl[64 + l];
++            qt[0][l] = (b0 & 3) | ((hi & 1) << 2);
++            qt[1][l] = ((b0 >> 2) & 3) | (((hi >> 1) & 1) << 2);
++            qt[2][l] = ((b0 >> 4) & 3) | (((hi >> 2) & 1) << 2);
++            qt[3][l] = ((b0 >> 6) & 3) | (((hi >> 3) & 1) << 2);
++            qt[4][l] = (b1 & 3) | (((hi >> 4) & 1) << 2);
++            qt[5][l] = ((b1 >> 2) & 3) | (((hi >> 5) & 1) << 2);
++            qt[6][l] = ((b1 >> 4) & 3) | (((hi >> 6) & 1) << 2);
++            qt[7][l] = ((b1 >> 6) & 3) | (((hi >> 7) & 1) << 2);
++        }
++        break;
++    case 4:
++        for (int l = 0; l < 32; ++l) {
++            const uint8_t* p = pl + 4 * l;
++            qt[0][l] = p[0] & 15; qt[1][l] = p[0] >> 4;
++            qt[2][l] = p[1] & 15; qt[3][l] = p[1] >> 4;
++            qt[4][l] = p[2] & 15; qt[5][l] = p[2] >> 4;
++            qt[6][l] = p[3] & 15; qt[7][l] = p[3] >> 4;
++        }
++        break;
++    case 5:
++        for (int l = 0; l < 32; ++l) {
++            const uint8_t* p = pl + 4 * l;
++            const uint8_t hi = pl[128 + l];
++            qt[0][l] = (p[0] & 15) | ((hi & 1) << 4);
++            qt[1][l] = (p[0] >> 4) | (((hi >> 1) & 1) << 4);
++            qt[2][l] = (p[1] & 15) | (((hi >> 2) & 1) << 4);
++            qt[3][l] = (p[1] >> 4) | (((hi >> 3) & 1) << 4);
++            qt[4][l] = (p[2] & 15) | (((hi >> 4) & 1) << 4);
++            qt[5][l] = (p[2] >> 4) | (((hi >> 5) & 1) << 4);
++            qt[6][l] = (p[3] & 15) | (((hi >> 6) & 1) << 4);
++            qt[7][l] = (p[3] >> 4) | (((hi >> 7) & 1) << 4);
++        }
++        break;
++    case 6:
++        for (int l = 0; l < 32; ++l) {
++            const uint8_t* p = pl + 4 * l;
++            const uint8_t h0 = pl[128 + 2 * l], h1 = pl[128 + 2 * l + 1];
++            qt[0][l] = (p[0] & 15) | ((h0 & 3) << 4);
++            qt[1][l] = (p[0] >> 4) | (((h0 >> 2) & 3) << 4);
++            qt[2][l] = (p[1] & 15) | (((h0 >> 4) & 3) << 4);
++            qt[3][l] = (p[1] >> 4) | (((h0 >> 6) & 3) << 4);
++            qt[4][l] = (p[2] & 15) | ((h1 & 3) << 4);
++            qt[5][l] = (p[2] >> 4) | (((h1 >> 2) & 3) << 4);
++            qt[6][l] = (p[3] & 15) | (((h1 >> 4) & 3) << 4);
++            qt[7][l] = (p[3] >> 4) | (((h1 >> 6) & 3) << 4);
++        }
++        break;
++    case 7:
++        for (int l = 0; l < 32; ++l) {
++            const int idx = pl[2 * l], sg = pl[2 * l + 1];
++            const uint8_t* m = e8p + idx * 8;
++            for (int j = 0; j < 8; ++j) {
++                const int v = m[j];
++                qt[j][l] = ((sg >> j) & 1) ? -v : v;
++            }
++        }
++        break;
++    case 8:
++        for (int l = 0; l < 32; ++l) {
++            const uint8_t* p = pl + 8 * l;
++            for (int j = 0; j < 8; ++j) qt[j][l] = static_cast<int8_t>(p[j]);
++        }
++        break;
++    default:
++        for (int j = 0; j < 8; ++j)
++            for (int l = 0; l < 32; ++l) qt[j][l] = 0;
++        break;
++    }
++}
+--- /dev/null
++++ b/compat/q4s/engine/src/q4lite/q4_moe_cpu_rdna23_kern.hpp
+@@ -0,0 +1,26 @@
++// src/q4lite/q4_moe_cpu_rdna23_kern.hpp - the AVX-512 kernels of the STRATA_RDNA23 CPU expert pool (q4_moe_cpu_rdna23_avx512.cpp), as plain functions.
++//
++// That file is the only one compiled with AVX-512 flags, and it holds nothing but these kernels (#795): no STL, no inline function of a shared header,
++// no static initialiser.  The pool, its threads, the CPU check (rdna23_avx512_supported) and the self-test are q4_moe_cpu_rdna23.cpp's, compiled for
++// the baseline ISA, and call these only after the CPU check.
++#pragma once
++
++#include <cstdint>
++
++namespace strata::q4lite::cpu {
++
++struct Rdna23Tables {   // built by q4_moe_cpu_rdna23.cpp (baseline ISA)
++    float div255[256];    // u / 255.0f, bit for bit
++    uint64_t e8p_u64[256];   // the built-in E8P codebook rows, 8 bytes each
++    uint64_t s15_u64[256];   // the five trits of a code-1 byte (243 values), one per byte
++};
++
++// x[K] (K % 256 == 0) into the per-superblock transposed layout x_T[j][l] = x[8 l + j] the row kernel reads; dst 64-byte aligned
++void r23_avx512_transpose_vec(const float* src, int K, float* dst);
++// out_base[t * out_stride + (r - out_row_base)] = row r of the code-`code` matrix at wbase (nsb superblocks a row) . x_t_ptrs[t], rows [r0, r1), nt tokens
++void r23_avx512_dot_rows(int code, const uint8_t* wbase, int r0, int r1, int nsb, const float* const* x_t_ptrs, int nt, const Rdna23Tables& tab,
++                         const uint8_t* e8p, float* out_base, int out_stride, int out_row_base);
++// act[I] = FWHT-128(act) in place (I % 128 == 0), then its transposed layout into act_t (64-byte aligned)
++void r23_avx512_fwht128_transpose(float* act, int I, float* act_t);
++
++}  // namespace strata::q4lite::cpu
+--- /dev/null
++++ b/compat/q4s/q4s_avx2_dispatch.hpp
+@@ -0,0 +1,10 @@
++#pragma once
++#include "basalt/kernels/cpu/native_expert.hpp"
++#include "q4s_blob_layout.hpp"
++namespace basalt::compat {
++bool q4s_avx2_enabled();
++void q4s_avx2_gu(const kernels::cpu::NativeFmt&,const strata::core::Q4sBlobHeader&,const uint8_t*,
++                 const void* const*,int,float* const*,int,int);
++void q4s_avx2_down(const kernels::cpu::NativeFmt&,const strata::core::Q4sBlobHeader&,const uint8_t*,
++                   const void* const*,int,float* const*,int,int);
++}
+--- /dev/null
++++ b/compat/q4s/q4s_avx2_dispatch.cpp
+@@ -0,0 +1,93 @@
++// Baseline ISA dispatcher for the pinned Strata AVX2 implementation.
++#include "q4s_avx2_dispatch.hpp"
++#include "basalt/kernels/cpu/expert_layout.hpp"
++#include "q4_moe_cpu.hpp"
++#include "q4s_cpu_kern.hpp"
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++namespace basalt::compat {
++namespace {
++namespace q = strata::q4lite;
++namespace qc = strata::q4lite::cpu;
++namespace av = strata::kernels::cpu::q4s;
++const qc::Rdna23Tables& tables() {
++    static const qc::Rdna23Tables t=[] {
++        qc::Rdna23Tables v{};
++        for(int b=0;b<256;++b) {
++            v.div255[b]=float(b)/255.0f;
++            int x=b;
++            for(int j=0;j<5;++j) {
++                v.s15_u64[b]|=uint64_t(uint8_t(x%3-1))<<(8*j);
++                x/=3;
++            }
++        }
++        return v;
++    }();
++    return t;
++}
++void transpose(const void* const* a,int base,int nt,int k,const float** xt) {
++    thread_local std::vector<float> buf;
++    const size_t need=size_t(nt)*k+16;
++    if(buf.size()<need)buf.resize(need);
++    auto* p=reinterpret_cast<float*>((reinterpret_cast<uintptr_t>(buf.data())+63u)&~uintptr_t(63));
++    for(int t=0;t<nt;++t) {
++        float* dst=p+size_t(t)*k;
++        av::avx2_transpose_vec(static_cast<const float*>(a[base+t]),k,dst);
++        xt[t]=dst;
++    }
++}
++void rows(int code,const uint8_t* w,int k,int r0,int r1,const float* const* xt,int nt,float* dst) {
++    av::avx2_dot_rows(code,q::sb_bytes(code),q::sk_half(code),w,r0,r1,k/256,
++        xt,nt,tables(),qc::e8p_table(),dst,r1-r0,r0);
++}
++}
++bool q4s_avx2_enabled() {
++    static const bool enabled=[] {
++        const char* e=std::getenv("BASALT_Q4S_AVX2");
++        return e && std::strcmp(e,"1")==0 && kernels::cpu::cpu_avx2_ok();
++    }();
++    return enabled;
++}
++void q4s_avx2_gu(const kernels::cpu::NativeFmt& f,const strata::core::Q4sBlobHeader& h,
++                 const uint8_t* body,const void* const* a,int nt,float* const* ff,int r0,int r1) {
++    const int D=int(f.n_embd),I=int(f.n_ff);
++    const auto* w=body+h.gu_off;
++    const bool scale=(h.flags&strata::core::kQ4sFlagHasSxd)!=0 && h.sxd_off>=0;
++    alignas(64) float g[16*64],u[16*64];
++    for(int t0=0;t0<nt;t0+=16) {
++        const int n=(std::min)(16,nt-t0);
++        const float* xt[16];
++        transpose(a,t0,n,D,xt);
++        for(int r=r0;r<r1;r+=64) {
++            int end=(std::min)(r+64,r1),nr=end-r;
++            rows(h.gu_code,w,D,r,end,xt,n,g);
++            rows(h.gu_code,w,D,I+r,I+end,xt,n,u);
++            for(int t=0;t<n;++t)for(int j=0;j<nr;++j) {
++                float v=q::q4_swiglu(g[t*nr+j],u[t*nr+j],0.f,0);
++                if(scale) {
++                    const auto* p=body+h.sxd_off+2*(r+j);
++                    v/=qc::half_to_float(uint16_t(p[0])|(uint16_t(p[1])<<8));
++                }
++                ff[t0+t][r+j]=v;
++            }
++        }
++    }
++}
++void q4s_avx2_down(const kernels::cpu::NativeFmt& f,const strata::core::Q4sBlobHeader& h,
++                   const uint8_t* body,const void* const* a,int nt,float* const* out,int r0,int r1) {
++    const int I=int(f.n_ff);
++    alignas(64) float v[16*64];
++    for(int t0=0;t0<nt;t0+=16) {
++        const int n=(std::min)(16,nt-t0);
++        const float* xt[16];
++        transpose(a,t0,n,I,xt);
++        for(int r=r0;r<r1;r+=64) {
++            int end=(std::min)(r+64,r1),nr=end-r;
++            rows(h.dn_code,body+h.dn_off,I,r,end,xt,n,v);
++            for(int t=0;t<n;++t)std::memcpy(out[t0+t]+r,v+size_t(t)*nr,size_t(nr)*sizeof(float));
++        }
++    }
++}
++}
+--- a/src/kernels/cpu/native_expert.cpp
++++ b/src/kernels/cpu/native_expert.cpp
+@@ -1,6 +1,7 @@
+ #if BASALT_CUDA_CC == 86
+ #include "q4_moe_cpu.hpp"
+ #include "q4s_blob_layout.hpp"
++#include "q4s_avx2_dispatch.hpp"
+ #endif
+ // src/kernels/cpu/native_expert.cpp - native (GGUF-form) experts on the CPU through the extracted ggml dot products.
+ // See the header.  The activation quantizers and the row dot products here are ggml's (src/kernels/cpu/ggml), so an
+@@ -401,6 +402,9 @@
+         strata::core::Q4sBlobHeader h;
+         std::memcpy(&h,blob,sizeof(h));
+         const auto* body=blob+256;
++        if(basalt::compat::q4s_avx2_enabled()) {
++            basalt::compat::q4s_avx2_gu(f,h,body,act,nt,ff,r0,r1);return;
++        }
+         const size_t rb=(f.n_embd/256)*strata::q4lite::sb_bytes(h.gu_code);
+         const auto* w=body+h.gu_off;
+         for(int ti=0;ti<nt;++ti)for(int r=r0;r<r1;++r) {
+@@ -531,6 +535,9 @@
+     if(f.d_type==150) {
+         strata::core::Q4sBlobHeader h;
+         std::memcpy(&h,blob,sizeof(h));
++        if(basalt::compat::q4s_avx2_enabled()) {
++            basalt::compat::q4s_avx2_down(f,h,blob+256,hq,nt,out,r0,r1);return;
++        }
+         const size_t rb=(f.n_ff/256)*strata::q4lite::sb_bytes(h.dn_code);
+         const auto* w=blob+256+h.dn_off;
+         for(int ti=0;ti<nt;++ti)for(int r=r0;r<r1;++r)
+--- /dev/null
++++ b/tests/kernels/cpu/q4s_avx2_rows_test.cpp
+@@ -0,0 +1,51 @@
++// Compare pinned AVX2 row arithmetic to the original scalar implementation.
++#include "basalt/kernels/cpu/expert_layout.hpp"
++#include "q4_moe_cpu.hpp"
++#include "q4s_cpu_kern.hpp"
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <random>
++#include <vector>
++namespace q=strata::q4lite;
++namespace c=strata::q4lite::cpu;
++namespace a=strata::kernels::cpu::q4s;
++int main() {
++    if(!basalt::kernels::cpu::cpu_avx2_ok())return 77;
++    c::Rdna23Tables tab{};
++    for(int b=0;b<256;++b) {
++        tab.div255[b]=float(b)/255.0f;
++        int x=b;
++        for(int j=0;j<5;++j){tab.s15_u64[b]|=uint64_t(uint8_t(x%3-1))<<(8*j);x/=3;}
++    }
++    std::mt19937 rng(0x9351u);
++    alignas(64) float x[16][2048],xt[16][2048];
++    const float* p[16];
++    constexpr int nr=73;
++    float out[16*nr];
++    size_t count=0;
++    for(int code=1;code<=8;++code)for(int k:{512,2048}) {
++        int sb=q::sb_bytes(code),rb=(k/256)*sb;
++        std::vector<uint8_t> w(nr*rb);
++        for(int r=0;r<nr;++r)for(int b=0;b<k/256;++b) {
++            auto* v=w.data()+r*rb+b*sb;
++            for(int j=0;j<sb;++j)v[j]=uint8_t(rng()%(code==1?243:256));
++            v[0]=0;v[1]=0x38;  // 0.5, finite
++        }
++        for(int t=0;t<16;++t) {
++            for(int j=0;j<k;++j)x[t][j]=float(int(rng()%2049)-1024)/1024.f;
++            a::avx2_transpose_vec(x[t],k,xt[t]);p[t]=xt[t];
++        }
++        for(int nt:{1,2,4,8,16}) {
++            a::avx2_dot_rows(code,sb,q::sk_half(code),w.data(),3,nr,k/256,p,nt,tab,c::e8p_table(),out,nr,3);
++            for(int t=0;t<nt;++t)for(int r=3;r<nr;++r) {
++                float ref=c::dot_row(code,w.data()+r*rb,k,x[t]);
++                if(std::memcmp(&ref,&out[t*nr+r-3],4)!=0) {
++                    std::fprintf(stderr,"FAIL code=%d k=%d nt=%d t=%d row=%d scalar=%g avx2=%g\n",code,k,nt,t,r,ref,out[t*nr+r-3]);return 1;
++                }
++                ++count;
++            }
++        }
++    }
++    std::printf("Q4S_AVX2_ROW_PARITY_PASS %zu scalar comparisons\n",count);
++}
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -3142,3 +3142,27 @@
+     target_link_libraries(model_qwen4exp_engine PRIVATE basalt_q4s_reader)
+   endif()
+ endif()
++
++# P9 Q4S AVX2: only the pinned ISA-specific file is compiled with AVX2.
++if(BASALT_CUDA_CC STREQUAL "86")
++  target_include_directories(kernels_cpu PRIVATE compat/q4s/engine/src/kernels/cpu)
++  target_sources(kernels_cpu PRIVATE compat/q4s/q4s_avx2_dispatch.cpp
++    compat/q4s/engine/src/kernels/cpu/q4s_avx2.cpp)
++  set_source_files_properties(compat/q4s/engine/src/kernels/cpu/q4s_avx2.cpp
++    PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
++  if(MSVC)
++    set_property(SOURCE compat/q4s/engine/src/kernels/cpu/q4s_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS /fp:strict)
++    set_source_files_properties(compat/q4s/q4s_avx2_dispatch.cpp PROPERTIES COMPILE_OPTIONS "/fp:strict")
++  else()
++    set_property(SOURCE compat/q4s/engine/src/kernels/cpu/q4s_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
++    set_source_files_properties(compat/q4s/q4s_avx2_dispatch.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
++  endif()
++  if(TARGET iq_avx2_test)
++    add_executable(q4s_avx2_rows_test tests/kernels/cpu/q4s_avx2_rows_test.cpp)
++    target_include_directories(q4s_avx2_rows_test PRIVATE compat/q4s/engine/src/q4lite
++      compat/q4s/engine/src/kernels/cpu)
++    target_link_libraries(q4s_avx2_rows_test PRIVATE kernels_cpu platform)
++    basalt_cpu_test(NAME q4s_avx2_rows_test COMMAND q4s_avx2_rows_test)
++    set_tests_properties(q4s_avx2_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2;q4s")
++  endif()
++endif()

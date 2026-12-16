@@ -1,0 +1,174 @@
+--- a/compat/q4s/q4s_source.hpp
++++ b/compat/q4s/q4s_source.hpp
+@@ -14,6 +14,12 @@
+     int experts() const noexcept { return experts_; }
+     size_t max_blob() const noexcept { return max_blob_; }
+     const strata::core::Q4sBlobHeader* header(int l,int e) const;
++    // Direct read into the caller's final RAM/cache staging slot. No intermediate
++    // expert allocation or converted weight file. No concurrent open/close.
++    // On failure written==0 and the caller must discard the slot.
++    bool copy_blob_into(int l,int e,uint8_t* dst,size_t capacity,size_t& written,std::string& err);
++    // Exact bytes in the original container, excluding the synthesized header.
++    bool body_extent(int l,int e,uint64_t& offset,size_t& bytes) const noexcept;
+     bool copy_blob(int l,int e,std::vector<uint8_t>& out,std::string& err);
+ private:
+     strata::artifact::StrataFileReader reader_;
+--- a/compat/q4s/q4s_source.cpp
++++ b/compat/q4s/q4s_source.cpp
+@@ -57,23 +57,42 @@
+     if(l<0||l>=layers_||e<0||e>=experts_)return nullptr;
+     return &headers_[size_t(l)*experts_+e];
+ }
+-bool Q4sExpertSource::copy_blob(int l,int e,std::vector<uint8_t>& out,std::string& err) {
+-    std::lock_guard<std::mutex> lk(io_);
+-    const auto* h=header(l,e);if(!h){err="Q4S: expert index out of range";return false;}
+-    const size_t idx=size_t(l)*experts_+e;
+-    const auto& sec=reader_.header().sections[4];
+-    const auto& de=reader_.expert_directory()[idx];
+-    std::vector<uint8_t> v(kQ4sHeaderBytes+h->body_bytes);
+-    std::memcpy(v.data(),h,sizeof(*h));
+-    if(!reader_.read_at(sec.file_offset+de.body_offset,v.data()+kQ4sHeaderBytes,h->body_bytes,err))return false;
+-    if(h->flags&kQ4sFlagHasSxd) {
+-        for(int i=0;i<512;++i) {
+-            uint16_t x=uint16_t(v[256+2*i])|(uint16_t(v[257+2*i])<<8);
+-            if((x&0x8000u)||(x&0x7fffu)==0||(x&0x7c00u)==0x7c00u) {
+-                err="Q4S: invalid S_xd scale";return false;
+-            }
+-        }
+-    }
+-    out.swap(v);return true;
++bool Q4sExpertSource::body_extent(int l,int e,uint64_t& offset,size_t& bytes) const noexcept {
++    const auto* h=header(l,e);if(!h)return false;
++    const auto& de=reader_.expert_directory()[size_t(l)*experts_+e];
++    offset=reader_.header().sections[4].file_offset+de.body_offset;
++    bytes=h->body_bytes;
++    return true;
++}
++bool Q4sExpertSource::copy_blob_into(int l,int e,uint8_t* dst,size_t capacity,size_t& written,std::string& err) {
++    std::lock_guard<std::mutex> lk(io_);
++    written=0;
++    const auto* h=header(l,e);
++    if(!h){err="Q4S: expert index out of range";return false;}
++    const size_t need=kQ4sHeaderBytes+size_t(h->body_bytes);
++    if(!dst||capacity<need){err="Q4S: destination slot too small";return false;}
++    uint64_t off=0;size_t bytes=0;
++    if(!body_extent(l,e,off,bytes)||bytes!=h->body_bytes){err="Q4S: body extent mismatch";return false;}
++    if(!reader_.read_at(off,dst+kQ4sHeaderBytes,bytes,err))return false;
++    if(h->flags&kQ4sFlagHasSxd) {
++        for(int i=0;i<512;++i) {
++            uint16_t x=uint16_t(dst[256+2*i])|(uint16_t(dst[257+2*i])<<8);
++            if((x&0x8000u)||(x&0x7fffu)==0||(x&0x7c00u)==0x7c00u) {
++                err="Q4S: invalid S_xd scale";return false;
++            }
++        }
++    }
++    std::memcpy(dst,h,sizeof(*h));
++    written=need;
++    return true;
++}
++bool Q4sExpertSource::copy_blob(int l,int e,std::vector<uint8_t>& out,std::string& err) {
++    // open()/close() require exclusive lifetime, as do header()/body_extent().
++    const auto* h=header(l,e);
++    if(!h){err="Q4S: expert index out of range";return false;}
++    std::vector<uint8_t> v(kQ4sHeaderBytes+h->body_bytes);
++    size_t written=0;
++    if(!copy_blob_into(l,e,v.data(),v.size(),written,err)||written!=v.size())return false;
++    out.swap(v);return true;
++}
+ }
+-}
+--- /dev/null
++++ b/compat/q4s/q4s_direct_source_test.cpp
+@@ -0,0 +1,82 @@
++// Direct source gate: original .strata -> caller-provided expert slot, no export.
++#include "q4s_source.hpp"
++#include <algorithm>
++#include <chrono>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <map>
++#include <set>
++#include <stdexcept>
++#include <vector>
++using basalt::compat::Q4sExpertSource;
++using namespace strata::core;
++static void check(bool ok,const char* msg) { if(!ok)throw std::runtime_error(msg); }
++int main(int argc,char** argv) {
++    try {
++        check(argc==3,"usage: q4s_direct_source_test COMPACT.strata MTP.strata");
++        for(int k=1;k<=2;++k) {
++            const bool mtp=k==2;
++            Q4sExpertSource src;
++            std::string err;
++            if(!src.open(argv[k],mtp?1:40,256,mtp,err))throw std::runtime_error(err);
++            std::ifstream raw(argv[k],std::ios::binary);
++            check(bool(raw),"independent raw reader open");
++            std::map<std::pair<int,int>,std::pair<int,int>> codes;
++            std::set<std::pair<int,int>> sample;
++            uint64_t exact=0,padded=0;
++            for(int l=0;l<src.layers();++l) {
++                size_t max_layer=0;
++                for(int e=0;e<256;++e) {
++                    const auto* h=src.header(l,e);
++                    check(h!=nullptr,"header missing");
++                    uint64_t off=0;size_t bytes=0;
++                    check(src.body_extent(l,e,off,bytes)&&bytes==h->body_bytes,"body extent");
++                    check(basalt::compat::q4s_blob_layout_ok(*h,kQ4sHeaderBytes+bytes,2048,512),"layout");
++                    codes.emplace(std::make_pair(h->gu_code,h->dn_code),std::make_pair(l,e));
++                    exact+=kQ4sHeaderBytes+bytes;
++                    max_layer=std::max(max_layer,kQ4sHeaderBytes+bytes);
++                    if(mtp||e==0||e==127||e==255)sample.emplace(l,e);
++                }
++                padded+=uint64_t((max_layer+255)&~size_t(255))*256;
++            }
++            for(const auto& item:codes)sample.insert(item.second);
++            std::vector<uint8_t> slot(src.max_blob()+64,0xa5),ref;
++            size_t written=999;
++            check(!src.copy_blob_into(-1,0,slot.data(),slot.size(),written,err)&&written==0,"bad expert accepted");
++            check(!src.copy_blob_into(0,0,slot.data(),1,written,err)&&written==0,"short slot accepted");
++            check(std::all_of(slot.begin(),slot.end(),[](uint8_t v){return v==0xa5;}),"invalid call modified slot");
++            uint64_t checked_bytes=0;
++            auto start=std::chrono::steady_clock::now();
++            for(auto [l,e]:sample) {
++                std::fill(slot.begin(),slot.end(),0xa5);
++                const auto* h=src.header(l,e);
++                uint64_t off=0;size_t bytes=0;
++                check(src.body_extent(l,e,off,bytes),"sample extent");
++                if(!src.copy_blob_into(l,e,slot.data(),src.max_blob(),written,err))
++                    throw std::runtime_error(err);
++                check(written==kQ4sHeaderBytes+bytes,"written size");
++                check(std::memcmp(slot.data(),h,kQ4sHeaderBytes)==0,"header mismatch");
++                ref.resize(bytes);
++                raw.seekg(static_cast<std::streamoff>(off));
++                raw.read(reinterpret_cast<char*>(ref.data()),static_cast<std::streamsize>(bytes));
++                check(bool(raw)&&std::memcmp(ref.data(),slot.data()+kQ4sHeaderBytes,bytes)==0,"original body differs");
++                check(std::all_of(slot.begin()+written,slot.end(),[](uint8_t v){return v==0xa5;}),"slot overrun");
++                checked_bytes+=bytes;
++            }
++            // Verify compatibility with the earlier offline exporter for one blob.
++            std::vector<uint8_t> exported;
++            if(!src.copy_blob(0,0,exported,err))throw std::runtime_error(err);
++            check(src.copy_blob_into(0,0,slot.data(),src.max_blob(),written,err)&&
++                  written==exported.size()&&std::memcmp(slot.data(),exported.data(),written)==0,
++                  "export compatibility");
++            const double sec=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
++            std::cout<<(mtp?"MTP":"TRUNK")<<" entries="<<src.count()<<" codec_pairs="<<codes.size()
++                     <<" exact_slot_bytes="<<exact<<" padded_slot_bytes="<<padded
++                     <<" saved_bytes="<<padded-exact<<" samples="<<sample.size()
++                     <<" checked_body_bytes="<<checked_bytes<<" seconds="<<sec<<" PASS\n";
++        }
++        std::cout<<"NATIVE_STRATA_DIRECT_SOURCE_PASS\n";
++        return 0;
++    } catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<"\n";return 1;}
++}
+--- a/compat/q4s/CMakeLists.txt
++++ b/compat/q4s/CMakeLists.txt
+@@ -39,3 +39,7 @@
+ find_package(Python3 COMPONENTS Interpreter REQUIRED)
+ add_test(NAME q4s_source_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_source.py $<TARGET_FILE:q4s_export>)
+ set_tests_properties(q4s_source_test PROPERTIES LABELS cpu TIMEOUT 300)
++
++# Native reader gate: host-only; no GPU kernel build needed.
++add_executable(q4s_direct_source_test q4s_direct_source_test.cpp)
++target_link_libraries(q4s_direct_source_test PRIVATE q4s_source)

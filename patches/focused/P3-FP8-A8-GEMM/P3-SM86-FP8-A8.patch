@@ -1,0 +1,457 @@
+--- /dev/null
++++ b/include/basalt/kernels/fp8_ampere/fp8_gemm.cuh
+@@ -0,0 +1,199 @@
++// Adapted from jRodCt, Basalt-Ampere PR #3, b8c80cf309b61d8650eaabdce3af5b4c16240233 (MIT).
++// include/basalt/kernels/fp8_ampere/fp8_gemm.cuh - the sm_86 (Ampere) row-scaled E4M3 W8A8 product.
++//
++// sm_86 has no FP8 tensor cores and no hardware E4M3->float conversion (the F2FP family is sm_89+), so the
++// plain path converts every code in software, ~14 instructions each.  The fallback this replaces paid that
++// conversion once per element per (token, row) pair, because it computed one token per block: the weight was
++// read, and converted, again for every token.  That is the whole cost of the kernel, not the memory traffic.
++//
++// The tiled kernel here stages the weight tile once per block and reuses it across the block's tokens, so each
++// weight element is converted once per block instead of once per token, and the activation tile once per block
++// instead of once per row.  A block covers kTileTokens tokens by kTileRows output rows, marching k in
++// kTileK-byte stages.  The accumulator is per (token, row) and lives in a register for the whole k loop, so a
++// token's output does not depend on how many tokens the call carried or on the token's position in the call.
++//
++// Our existing scalar implementation remains the reference and default in fp8_gemm.cu.
++//
++// Operands (as in basalt/kernels/fp8_gemm.hpp): activation codes x [tokens][k] E4M3 with one FP32 scale per
++// token, weight codes w [rows][k] E4M3 with one BF16 scale per row; out[token][row] = (x[token] . w[row]) *
++// x_scale[token] * w_scale[row].
++#pragma once
++
++#include "basalt/kernels/fp8_gemm.hpp"
++
++#include <cuda_bf16.h>
++#include <cuda_fp8.h>
++#include <cuda_runtime.h>
++
++#include <cstdint>
++
++namespace basalt::kernels::fp8_ampere {
++
++// ---- the tile -------------------------------------------------------------------------------------------------
++constexpr int kTileTokens = 128;   // tokens a block covers
++constexpr int kTileRows = 64;      // output rows a block covers
++constexpr int kTileK = 64;         // bytes of k a stage covers
++constexpr int kTileThreads = 256;
++// The shared row pitch, in bf16 elements, must be a multiple of 8 so that a 16-byte store lands aligned.
++constexpr int kPitch = kTileK + 8;
++// Per thread: kTileTokens/kPerTokenGroups tokens by kTileRows/kPerRowGroups rows.
++constexpr int kPerTokenGroups = kTileThreads / 16;   // 16 thread groups over the tokens
++constexpr int kPerRowGroups = kTileThreads / 16;     // 16 thread groups over the rows
++constexpr int kTokensPerThread = kTileTokens / kPerTokenGroups;   // 8
++constexpr int kRowsPerThread = kTileRows / kPerRowGroups;         // 4
++
++// 16 E4M3 codes -> 16 BF16, packed low half first (bf16 element i of a pair lives in bits 16*(i&1) of the
++// register).  __bfloat16_as_ushort is the bit-preserving conversion: assigning __float2bfloat16 to a uint16_t
++// converts by value and yields denormals.
++__device__ __forceinline__ void cvt16_e4m3_to_bf16(const uint4& v, uint4& o0, uint4& o1) {
++    const std::uint8_t* b = reinterpret_cast<const std::uint8_t*>(&v);
++    alignas(4) uint16_t t[16];
++#pragma unroll
++    for (int i = 0; i < 16; ++i)
++        t[i] = __bfloat16_as_ushort(__float2bfloat16(float(*reinterpret_cast<const __nv_fp8_e4m3*>(&b[i]))));
++    o0 = make_uint4(*reinterpret_cast<const uint32_t*>(&t[0]), *reinterpret_cast<const uint32_t*>(&t[2]),
++                    *reinterpret_cast<const uint32_t*>(&t[4]), *reinterpret_cast<const uint32_t*>(&t[6]));
++    o1 = make_uint4(*reinterpret_cast<const uint32_t*>(&t[8]), *reinterpret_cast<const uint32_t*>(&t[10]),
++                    *reinterpret_cast<const uint32_t*>(&t[12]), *reinterpret_cast<const uint32_t*>(&t[14]));
++}
++
++// 4 BF16 -> 4 float.
++__device__ __forceinline__ void ld4_bf16(const __nv_bfloat16* p, float* f) {
++    const uint2 raw = *reinterpret_cast<const uint2*>(p);
++    const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
++    const float2 a = __bfloat1622float2(h[0]);
++    const float2 b = __bfloat1622float2(h[1]);
++    f[0] = a.x; f[1] = a.y; f[2] = b.x; f[3] = b.y;
++}
++
++// ---- the tiled product ----------------------------------------------------------------------------------------
++// Mode: 0 BF16 out, 1 FP32 out, 2 the SwiGLU gate|up product (the up rows follow the gate rows), 3 the shared
++// expert's down product (routed + beta * product).
++template <int Mode>
++__global__ __launch_bounds__(kTileThreads) void fp8_a8_gemm_ampere_tiled_kernel(Fp8A8Gemm g, void* out,
++                                                                                 const float* beta,
++                                                                                 const float* routed) {
++    constexpr int kRowsPerOut = (Mode == 2) ? 2 : 1;
++    const int out_rows = (Mode == 2) ? (g.rows >> 1) : g.rows;
++
++    __shared__ __align__(16) __nv_bfloat16 As[kTileTokens][kPitch];              // [token][k]
++    __shared__ __align__(16) __nv_bfloat16 Bs[kRowsPerOut][kTileRows][kPitch];   // [sub][row][k]
++
++    const int tid = threadIdx.x;
++    const int t0 = blockIdx.y * kTileTokens;
++    const int r0 = blockIdx.x * kTileRows;
++
++    float acc[kRowsPerOut][kTokensPerThread][kRowsPerThread];
++#pragma unroll
++    for (int sub = 0; sub < kRowsPerOut; ++sub)
++#pragma unroll
++        for (int q = 0; q < kTokensPerThread; ++q)
++#pragma unroll
++            for (int p = 0; p < kRowsPerThread; ++p) acc[sub][q][p] = 0.0f;
++
++    for (int k0 = 0; k0 < g.k; k0 += kTileK) {
++        __syncthreads();   // the previous stage's readers are done with the shared tiles
++        // stage A: the activations of the block's tokens, converted once
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            const int id = tid + i * kTileThreads;
++            const int tl = id >> 2, ch = id & 3;
++            const int64_t t = (int64_t) t0 + tl;
++            uint4 v = make_uint4(0, 0, 0, 0);
++            if (t < g.tokens) v = *reinterpret_cast<const uint4*>(g.x + t * g.k + k0 + ch * 16);
++            uint4 o0, o1;
++            cvt16_e4m3_to_bf16(v, o0, o1);
++            *reinterpret_cast<uint4*>(&As[tl][ch * 16]) = o0;
++            *reinterpret_cast<uint4*>(&As[tl][ch * 16 + 8]) = o1;
++        }
++        // stage B: the weight rows of the block's output rows, converted once
++#pragma unroll
++        for (int sub = 0; sub < kRowsPerOut; ++sub) {
++#pragma unroll
++            for (int i = 0; i < (kRowsPerOut == 1 ? 1 : 1); ++i) {
++                const int id = tid + i * kTileThreads;
++                const int rl = id >> 2, ch = id & 3;
++                const int64_t r = (int64_t) r0 + rl;
++                uint4 v = make_uint4(0, 0, 0, 0);
++                // the SwiGLU mode's up rows follow the gate rows, past the block's output rows
++                if (r < out_rows) {
++                    const int64_t row = (Mode == 2 && sub == 1) ? r + out_rows : r;
++                    v = *reinterpret_cast<const uint4*>(g.w + row * g.k + k0 + ch * 16);
++                }
++                uint4 o0, o1;
++                cvt16_e4m3_to_bf16(v, o0, o1);
++                *reinterpret_cast<uint4*>(&Bs[sub][rl][ch * 16]) = o0;
++                *reinterpret_cast<uint4*>(&Bs[sub][rl][ch * 16 + 8]) = o1;
++            }
++        }
++        __syncthreads();   // the tiles are complete before anyone reads them
++
++        const int tb = tid >> 4;   // the thread's token group
++        const int rb = tid & 15;   // the thread's row group
++#pragma unroll
++        for (int kk = 0; kk < kTileK; kk += 4) {
++            float a[kTokensPerThread][4];
++            float b[kRowsPerOut][kRowsPerThread][4];
++#pragma unroll
++            for (int q = 0; q < kTokensPerThread; ++q) ld4_bf16(&As[tb + q * 16][kk], a[q]);
++#pragma unroll
++            for (int sub = 0; sub < kRowsPerOut; ++sub)
++#pragma unroll
++                for (int q = 0; q < kRowsPerThread; ++q) ld4_bf16(&Bs[sub][rb + q * 16][kk], b[sub][q]);
++#pragma unroll
++            for (int sub = 0; sub < kRowsPerOut; ++sub)
++#pragma unroll
++                for (int q = 0; q < kTokensPerThread; ++q)
++#pragma unroll
++                    for (int p = 0; p < kRowsPerThread; ++p)
++#pragma unroll
++                        for (int e = 0; e < 4; ++e) acc[sub][q][p] = fmaf(a[q][e], b[sub][p][e], acc[sub][q][p]);
++        }
++    }
++
++#pragma unroll
++    for (int q = 0; q < kTokensPerThread; ++q) {
++        const int64_t t = (int64_t) t0 + (tid >> 4) + q * 16;
++        if (t >= g.tokens) continue;
++        const float xs = g.x_scales[t];
++#pragma unroll
++        for (int p = 0; p < kRowsPerThread; ++p) {
++            const int64_t r = (int64_t) r0 + (tid & 15) + p * 16;
++            if (r >= out_rows) continue;
++            if constexpr (Mode == 2) {
++                const float wg = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&g.w_scales[r]));
++                const float wu = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&g.w_scales[r + out_rows]));
++                const float gv = acc[0][q][p] * (xs * wg);
++                const float uv = acc[1][q][p] * (xs * wu);
++                const float silu = gv / (1.0f + expf(-gv));
++                reinterpret_cast<__nv_bfloat16*>(out)[(std::size_t) t * out_rows + r] = __float2bfloat16(silu * uv);
++            } else {
++                const float ws = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&g.w_scales[r]));
++                const float val = acc[0][q][p] * (xs * ws);
++                const std::size_t idx = (std::size_t) t * g.rows + r;
++                if constexpr (Mode == 0) {
++                    reinterpret_cast<__nv_bfloat16*>(out)[idx] = __float2bfloat16(val);
++                } else if constexpr (Mode == 1) {
++                    reinterpret_cast<float*>(out)[idx] = val;
++                } else if constexpr (Mode == 3) {
++                    const float base = routed ? routed[idx] : 0.0f;
++                    reinterpret_cast<float*>(out)[idx] = base + beta[t] * val;
++                }
++            }
++        }
++    }
++}
++
++// ---- launchers ------------------------------------------------------------------------------------------------
++// The tiled schedule: a block covers kTileTokens tokens by kTileRows output rows.
++template <int Mode>
++void launch_ampere_fp8_gemm_tiled(const Fp8A8Gemm& g, void* out, void* stream, const float* beta = nullptr,
++                                  const float* routed = nullptr) {
++    if (g.tokens <= 0 || g.rows <= 0) return;
++    const int out_rows = (Mode == 2) ? (g.rows >> 1) : g.rows;
++    const dim3 grid((out_rows + kTileRows - 1) / kTileRows, (g.tokens + kTileTokens - 1) / kTileTokens);
++    fp8_a8_gemm_ampere_tiled_kernel<Mode>
++        <<<grid, kTileThreads, 0, (cudaStream_t) stream>>>(g, out, beta, routed);
++}
++
++}  // namespace basalt::kernels::fp8_ampere
+--- a/src/kernels/cuda/fp8_gemm.cu
++++ b/src/kernels/cuda/fp8_gemm.cu
+@@ -2,6 +2,7 @@
+ // semantics; no allocation or hardware FP8/TMA instructions. Optimize after parity.
+ #if BASALT_CUDA_CC == 86
+ #include "basalt/kernels/fp8_gemm.hpp"
++#include "basalt/kernels/fp8_ampere/fp8_gemm.cuh"
+ #include "basalt/log.hpp"
+ #include <cuda_runtime.h>
+ #include <cuda_fp16.h>
+@@ -66,6 +67,16 @@
+ void check_cuda(){const auto e=cudaGetLastError();if(e!=cudaSuccess){basalt::log::error("basalt","SM86 FP8 reference: %s",cudaGetErrorString(e));std::abort();}}
+ template<class Out,int Mode> void launch(const Fp8A8Gemm& g,Out* y,void* stream,const float* beta=nullptr,const float* routed=nullptr){
+     if(!g.x||!g.w||!g.x_scales||!g.w_scales||g.k<=0||g.rows<=0||g.tokens<=0){basalt::log::error("basalt","SM86 FP8 reference: invalid operands");std::abort();}
++    // Fixed process-level choice: no token-width switch (would change reduction order).
++    static const bool tiled = [] { const char* e = std::getenv("BASALT_SM86_A8_TILED"); return e && e[0]=='1' && e[1]=='\0'; }();
++    const bool aligned = ((reinterpret_cast<uintptr_t>(g.x) | reinterpret_cast<uintptr_t>(g.w)) & 15u) == 0;
++    if (tiled && aligned && g.k % 64 == 0 && (Mode != 1 || g.rows % 2 == 0) &&
++        g.tokens <= 65535 * fp8_ampere::kTileTokens) {
++        constexpr int TileMode = Mode==1 ? 2 : Mode==2 ? 3 : std::is_same_v<Out,float> ? 1 : 0;
++        fp8_ampere::launch_ampere_fp8_gemm_tiled<TileMode>(g, y, stream, beta, routed);
++        check_cuda();
++        return;
++    }
+     const size_t n=size_t(g.tokens)*(Mode==1?g.rows/2:g.rows);
+     product<Out,Mode><<<unsigned((n+3)/4),128,0,(cudaStream_t)stream>>>(g,y,beta,routed);
+     check_cuda();
+--- /dev/null
++++ b/include/basalt/kernels/fp8_ampere/gr_up_mix.cuh
+@@ -0,0 +1,188 @@
++// Adapted from jRodCt, Basalt-Ampere PR #3, b8c80cf309b61d8650eaabdce3af5b4c16240233 (MIT).
++// include/basalt/kernels/fp8_ampere/gr_up_mix.cuh - the sm_86 (Ampere) hyper-connection up product and mix.
++//
++// sm_86 has no FP8 tensor cores and no hardware E4M3->float conversion (the F2FP family is sm_89+), so the
++// plain path converts every code in software, ~14 instructions each, and it did that once per element per
++// (token, row) pair: one token per block meant the weight was read, and converted, again for every token.
++// This kernel stages the weight tile once per block and reuses it across the block's tokens, so each weight
++// element is converted once per block instead of once per token.
++//
++// The arithmetic is the one gr_up_mix_f8_ampere_kernel computes, unchanged:
++//
++//     for each stream c:  g_c = (lq[t] . wq[c*N + d]) * ls[t] * ws[c*N + d]
++//                         x_c = R[t*D + c*N + d] * rs[t*HC + c] * w_norm[c*N + d]
++//     out[t][d] = ( sum_c x_c * sigm(g_c) ) / HC
++//
++// The accumulator is per (token, column, stream) and lives in a register for the whole k loop, so a token's
++// output does not depend on how many tokens the call carried or on the token's position in the call.
++//
++// This is an optional comparison against our existing FP16 Tensor Core path.
++#pragma once
++
++#include <cuda_bf16.h>
++#include <cuda_fp8.h>
++#include <cuda_runtime.h>
++
++#include <cstdint>
++
++namespace basalt::kernels::fp8_ampere {
++
++// ---- the tile -------------------------------------------------------------------------------------------------
++// A block covers kMixTokens tokens and kMixCols columns d, all HC streams.  The weight tile is HC * kMixCols
++// rows of LR bytes; the activation tile is kMixTokens rows of LR bytes.  Both are staged one k-chunk at a
++// time, in BF16.
++constexpr int kMixTokens = 64;   // tokens a block covers
++constexpr int kMixCols = 32;     // columns d a block covers
++constexpr int kMixK = 64;        // bytes of k a stage covers
++constexpr int kMixThreads = 256;
++// The shared row pitch, in bf16 elements, must be a multiple of 8 so a 16-byte store lands aligned
++// (kMixPitch * 2 = 144 bytes, a multiple of 16).
++constexpr int kMixPitch = kMixK + 8;
++// A warp takes the block's 32 columns; the 8 warps split the block's tokens.
++constexpr int kMixTokPerThread = kMixTokens / (kMixThreads / 32);
++
++// 16 E4M3 codes -> 16 BF16, packed low half first.  __bfloat16_as_ushort is the bit-preserving conversion:
++// assigning __float2bfloat16 to a uint16_t converts by value and yields denormals.
++__device__ __forceinline__ void mix_cvt16_e4m3_to_bf16(const uint4& v, uint4& o0, uint4& o1) {
++    const std::uint8_t* b = reinterpret_cast<const std::uint8_t*>(&v);
++    alignas(4) uint16_t t[16];
++#pragma unroll
++    for (int i = 0; i < 16; ++i)
++        t[i] = __bfloat16_as_ushort(__float2bfloat16(float(*reinterpret_cast<const __nv_fp8_e4m3*>(&b[i]))));
++    o0 = make_uint4(*reinterpret_cast<const uint32_t*>(&t[0]), *reinterpret_cast<const uint32_t*>(&t[2]),
++                    *reinterpret_cast<const uint32_t*>(&t[4]), *reinterpret_cast<const uint32_t*>(&t[6]));
++    o1 = make_uint4(*reinterpret_cast<const uint32_t*>(&t[8]), *reinterpret_cast<const uint32_t*>(&t[10]),
++                    *reinterpret_cast<const uint32_t*>(&t[12]), *reinterpret_cast<const uint32_t*>(&t[14]));
++}
++
++// The output images: the BF16 and the FP16 rows of the mix, the same rounding the model's own path uses.
++__device__ __forceinline__ uint16_t mix_bf16(float f) {
++    uint32_t u = __float_as_uint(f);
++    u += 0x7fffu + ((u >> 16) & 1u);
++    return (uint16_t) (u >> 16);
++}
++__device__ __forceinline__ uint16_t mix_fp16(float f) { return __half_as_ushort(__float2half_rn(f)); }
++__device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
++
++// ---- the tiled product and mix --------------------------------------------------------------------------------
++// N, HC, LR and D are the model's shape; the kernel is instantiated once per shape (the .inc includes this
++// header inside the shape's namespace).
++template <int N, int HC, int LR, int D>
++__global__ __launch_bounds__(kMixThreads) void gr_up_mix_f8_ampere_tiled_kernel(
++    const uint8_t* __restrict__ lq, const float* __restrict__ ls, const uint8_t* __restrict__ wq,
++    const uint16_t* __restrict__ ws, const uint16_t* __restrict__ R, const float* __restrict__ rs,
++    const float* __restrict__ w_norm, float* __restrict__ mixed, uint16_t* __restrict__ mixed16,
++    uint16_t* __restrict__ mixed_h, int64_t T) {
++    // The shared tiles: the weight rows of the block's columns (HC * kMixCols rows) and the activations of
++    // the block's tokens (kMixTokens rows), both in BF16, staged one k-chunk at a time.
++    __shared__ __align__(16) __nv_bfloat16 Xs[kMixTokens][kMixPitch];    // [token][k]
++    __shared__ __align__(16) __nv_bfloat16 Ws[HC * kMixCols][kMixPitch]; // [c * kMixCols + col][k]
++
++    const int tid = threadIdx.x;
++    const int64_t t0 = (int64_t) blockIdx.y * kMixTokens;
++    const int d0 = (int) blockIdx.x * kMixCols;
++    const int col = tid & 31;          // the thread's column d
++    const int tgroup = tid >> 5;       // the thread's token group
++
++    // The gate accumulator per (stream, token of the thread).
++    float acc[HC][kMixTokPerThread];
++#pragma unroll
++    for (int c = 0; c < HC; ++c)
++#pragma unroll
++        for (int q = 0; q < kMixTokPerThread; ++q) acc[c][q] = 0.0f;
++
++    for (int k0 = 0; k0 < LR; k0 += kMixK) {
++        __syncthreads();   // the previous stage's readers are done with the shared tiles
++        // stage the activations: kMixTokens rows of kMixK bytes, converted once
++        {
++            const int row = tid >> 2, ch = tid & 3;
++            const int64_t t = t0 + row;
++            uint4 v = make_uint4(0, 0, 0, 0);
++            if (t < T) v = *reinterpret_cast<const uint4*>(lq + t * LR + k0 + ch * 16);
++            uint4 o0, o1;
++            mix_cvt16_e4m3_to_bf16(v, o0, o1);
++            *reinterpret_cast<uint4*>(&Xs[row][ch * 16]) = o0;
++            *reinterpret_cast<uint4*>(&Xs[row][ch * 16 + 8]) = o1;
++        }
++        // stage the weights: HC * kMixCols rows of kMixK bytes, converted once
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            const int id = tid + i * kMixThreads;
++            const int row = id >> 2, ch = id & 3;
++            const int c = row / kMixCols, cl = row % kMixCols;
++            uint4 v = make_uint4(0, 0, 0, 0);
++            if (d0 + cl < N)
++                v = *reinterpret_cast<const uint4*>(wq + ((int64_t) c * N + d0 + cl) * LR + k0 + ch * 16);
++            uint4 o0, o1;
++            mix_cvt16_e4m3_to_bf16(v, o0, o1);
++            *reinterpret_cast<uint4*>(&Ws[row][ch * 16]) = o0;
++            *reinterpret_cast<uint4*>(&Ws[row][ch * 16 + 8]) = o1;
++        }
++        __syncthreads();   // the tiles are complete before anyone reads them
++
++        // The product: the thread's column d and its tokens, over the stage's k values.  Each k value is a
++        // separate product: the sum of the products, not the product of the sums.
++#pragma unroll
++        for (int kk = 0; kk < kMixK; kk += 4) {
++            float x[kMixTokPerThread][4];
++#pragma unroll
++            for (int q = 0; q < kMixTokPerThread; ++q) {
++                const uint2 raw = *reinterpret_cast<const uint2*>(&Xs[tgroup * kMixTokPerThread + q][kk]);
++                const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
++                const float2 x0 = __bfloat1622float2(h[0]);
++                const float2 x1 = __bfloat1622float2(h[1]);
++                x[q][0] = x0.x; x[q][1] = x0.y; x[q][2] = x1.x; x[q][3] = x1.y;
++            }
++#pragma unroll
++            for (int c = 0; c < HC; ++c) {
++                const uint2 raw = *reinterpret_cast<const uint2*>(&Ws[c * kMixCols + col][kk]);
++                const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
++                const float2 w0 = __bfloat1622float2(h[0]);
++                const float2 w1 = __bfloat1622float2(h[1]);
++                const float w[4] = {w0.x, w0.y, w1.x, w1.y};
++#pragma unroll
++                for (int q = 0; q < kMixTokPerThread; ++q)
++#pragma unroll
++                    for (int e = 0; e < 4; ++e) acc[c][q] = fmaf(x[q][e], w[e], acc[c][q]);
++            }
++        }
++    }
++
++    // The mix: the gate's sigmoid, the residual rows and the per-stream scales.
++    const int d = d0 + col;
++    if (d >= N) return;
++#pragma unroll
++    for (int q = 0; q < kMixTokPerThread; ++q) {
++        const int64_t t = t0 + tgroup * kMixTokPerThread + q;
++        if (t >= T) continue;
++        const float sa = ls[t];
++        float s = 0.0f;
++#pragma unroll
++        for (int c = 0; c < HC; ++c) {
++            const int64_t row = (int64_t) c * N + d;
++            const float sw = __uint_as_float((uint32_t) ws[row] << 16);
++            const float g = acc[c][q] * sa * sw;
++            const float rv = __uint_as_float((uint32_t) R[t * D + row] << 16);
++            const float x = rv * rs[t * HC + c] * w_norm[row];
++            s = fmaf(x, sigm(g), s);
++        }
++        s /= (float) HC;
++        const int64_t idx = t * N + d;
++        if (mixed) mixed[idx] = s;
++        if (mixed16) mixed16[idx] = mix_bf16(s);
++        if (mixed_h) mixed_h[idx] = mix_fp16(s);
++    }
++}
++
++// ---- launchers ------------------------------------------------------------------------------------------------
++template <int N, int HC, int LR, int D>
++void launch_gr_up_mix_f8_ampere_tiled(const uint8_t* lq, const float* ls, const uint8_t* wq, const uint16_t* ws,
++                                       const uint16_t* R, const float* rs, const float* w_norm, float* mixed,
++                                       uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
++    if (T <= 0) return;
++    const dim3 grid((N + kMixCols - 1) / kMixCols, (unsigned) ((T + kMixTokens - 1) / kMixTokens));
++    gr_up_mix_f8_ampere_tiled_kernel<N, HC, LR, D>
++        <<<grid, kMixThreads, 0, (cudaStream_t) stream>>>(lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T);
++}
++
++}  // namespace basalt::kernels::fp8_ampere
+--- a/src/models/qwen4exp/prefill/kernels.cu
++++ b/src/models/qwen4exp/prefill/kernels.cu
+@@ -22,6 +22,9 @@
+ #include "basalt/prefill/moe_fp4.hpp"
+ 
+ #include "basalt/models/qwen4exp/shape.hpp"
++#if BASALT_CUDA_CC == 86
++#include "basalt/kernels/fp8_ampere/gr_up_mix.cuh"
++#endif
+ 
+ namespace basalt::prefill {
+ using models::qwen4exp::kFlash;
+--- a/src/models/qwen4exp/prefill/kernels_body.inc
++++ b/src/models/qwen4exp/prefill/kernels_body.inc
+@@ -1084,6 +1084,22 @@
+ void gr_up_mix_f8(const float* lo, uint8_t* lq, float* ls, const uint8_t* wq, const uint16_t* ws, const uint16_t* R,
+                   const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T,
+                   void* stream) {
++#if BASALT_CUDA_CC == 86
++    // Only the A3B prompt shape; keep the existing TC path for every other case.
++    if constexpr (N == 2048 && HC == 4 && LR == 256 && D == 8192) {
++        static const bool tiled = [] { const char* e=std::getenv("BASALT_SM86_HC_PREFILL_TILED"); return e && e[0]=='1' && e[1]=='\0'; }();
++        if (tiled && T > 0 && T <= 65535LL * basalt::kernels::fp8_ampere::kMixTokens &&
++            ((reinterpret_cast<uintptr_t>(lq) | reinterpret_cast<uintptr_t>(wq)) & 15u)==0) {
++            const auto s = (cudaStream_t) stream;
++            gr_silu_q_kernel<true><<<(unsigned) ((T + 7) / 8), 256, 0, s>>>(lo, (int8_t*) lq, ls, T);
++            check("gr_silu_q_f8_ampere_tiled");
++            basalt::kernels::fp8_ampere::launch_gr_up_mix_f8_ampere_tiled<N, HC, LR, D>(
++                lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, s);
++            check("gr_up_mix_f8_ampere_tiled");
++            return;
++        }
++    }
++#endif
+     gr_up_mix_q_t<true>(lo, (int8_t*) lq, ls, (const int8_t*) wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream);
+ }
+ template <bool F8>

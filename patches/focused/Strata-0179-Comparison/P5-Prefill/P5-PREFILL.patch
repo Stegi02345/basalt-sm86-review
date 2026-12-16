@@ -1,0 +1,685 @@
+--- a/include/basalt/models/qwen4exp/kernels/native_ple_postops.hpp
++++ b/include/basalt/models/qwen4exp/kernels/native_ple_postops.hpp
+@@ -37,6 +37,13 @@
+ void native_ple_postops_batch(const float* key, float* hidden, const float* value, float* history, const PleWeights& w,
+                               float* query_norm, float* gate, int T, void* stream);
+ 
++// A3B prefill: same FP32 norm/gate/conv/history arithmetic, with
++// BF16 hidden loads and one final BF16 store. Eliminates full-chunk
++// in-place widen/narrow and preserves the existing rounding boundary.
++void native_ple_postops_batch_bf16(const float* key,uint16_t* hidden,const float* value,
++                                   float* history,const PleWeights& w,float* query_norm,
++                                   float* gate,int T,void* stream);
++
+ /// A verify window's PLE after its projections, T rows in two launches: per row, element for element, native_gr_post's
+ /// pending write into the hidden rows, native_ple_postops, the history advance and a copy of the advanced history.
+ struct PleWindowArgs {
+--- a/include/basalt/models/qwen4exp/kernels/ngram.hpp
++++ b/include/basalt/models/qwen4exp/kernels/ngram.hpp
+@@ -212,6 +212,10 @@
+     // reader/prefetch tickets; return compact bytes in token/head order.
+     bool compact_iq4_ready() const;
+     bool gather_compact_iq4(const uint32_t* rows,size_t n_tokens,uint8_t* out,std::string& err);
++    // Prompt-side independent ticket: no access to the decode ring.
++    bool gather_compact_iq4_rows(const uint32_t* rows,size_t n_tokens,uint8_t* out,
++                                 std::string& err,std::atomic<uint64_t>* completed=nullptr);
++
+ 
+     /// Same result as `gather_batch`, but it issues and collects only its own request: it never touches the
+     /// prefetch ring or the single-token slot, so a prompt read on another thread cannot collect, or wait on,
+--- a/include/basalt/models/qwen4exp/kernels/ple_dev.hpp
++++ b/include/basalt/models/qwen4exp/kernels/ple_dev.hpp
+@@ -33,5 +33,7 @@
+ // Mapped compact IQ4_NL [T][16][72 bytes] to FP32 [T][2048].
+ // Called only after the existing host-row publication fence; no allocation.
+ void ple_compact_iq4_a3b(const uint8_t* raw,int T,float* out,void* stream);
++// Device-local prompt rows, no eight-row verifier restriction.
++void ple_compact_iq4_prefill(const uint8_t* raw,int T,float* out,void* stream);
+ 
+ }  // namespace basalt::kernels
+--- a/include/basalt/models/qwen4exp/prefill/gemm.hpp
++++ b/include/basalt/models/qwen4exp/prefill/gemm.hpp
+@@ -82,6 +82,12 @@
+     void native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y, int64_t T, int64_t N, int64_t K,
+                      int64_t ldy = 0);
+ 
++    // A3B native QKV+Z, one larger FP16 GEMM into the existing FP32
++    // temporary followed by one scatter/narrow. May change FP32 rounding
++    // because cuBLAS chooses by matrix shape. False before enqueue only.
++    bool native_gdn_pair(const uint16_t* X,int type,const void* Wq,const void* Wz,
++                         uint16_t* Yq,uint16_t* Yz,int64_t T,int64_t K,int64_t Q,int64_t Z);
++
+     /// One Q8_0 output of `q8_multi`: ggml blocks [N][K / 32], Y rows ldy apart (0: N), FP32 or (StoreBF16) BF16.
+     struct Q8Out {
+         const void* W_blocks;
+--- a/src/models/qwen4exp/kernels/native_ple_postops.cu
++++ b/src/models/qwen4exp/kernels/native_ple_postops.cu
+@@ -68,4 +68,9 @@
+     if (ple_wide()) ple_2560::native_ple_postops_batch(key, hidden, value, history, w, query_norm, gate, T, stream);
+     else ple_2048::native_ple_postops_batch(key, hidden, value, history, w, query_norm, gate, T, stream);
+ }
++void native_ple_postops_batch_bf16(const float* key,uint16_t* hidden,const float* value,float* history,
++                                   const PleWeights& w,float* query_norm,float* gate,int T,void* stream) {
++    if(ple_wide())throw std::invalid_argument("BF16 PLE batch requires 2048 hidden");
++    ple_2048::native_ple_postops_batch_bf16(key,hidden,value,history,w,query_norm,gate,T,stream);
++}
+ } // namespace basalt::kernels
+--- a/src/models/qwen4exp/kernels/native_ple_postops_body.inc
++++ b/src/models/qwen4exp/kernels/native_ple_postops_body.inc
+@@ -86,21 +86,29 @@
+ }
+ // the weighted RMS norms of key and hidden and gate_kernel in one pass: a block per (token, group) row; the normalized
+ // rows stay in shared memory (the gate reads them as gate_kernel's 512 threads would)
+-__global__ void __launch_bounds__(1024) gate_norm_kernel(const float* __restrict__ key, const float* __restrict__ hidden,
++__device__ __forceinline__ float ple_hidden_load(float v){return v;}
++__device__ __forceinline__ float ple_hidden_load(uint16_t v){return __uint_as_float((uint32_t)v<<16);}
++__device__ __forceinline__ void ple_hidden_store(float& dst,float v){dst=v;}
++__device__ __forceinline__ void ple_hidden_store(uint16_t& dst,float v) {
++    uint32_t u=__float_as_uint(v);
++    u+=0x7fffu+((u>>16)&1u);dst=(uint16_t)(u>>16);
++}
++template<class RT>
++__global__ void __launch_bounds__(1024) gate_norm_kernel(const float* __restrict__ key, const RT* __restrict__ hidden,
+                                                          const float* __restrict__ gamma_key,
+                                                          const float* __restrict__ gamma_query, float* __restrict__ gate,
+                                                          float scale_in) {
+     __shared__ float nk[N], nq[N], sums_k[32], sums_q[32], partials[32];
+     const size_t row_offset = size_t(blockIdx.x) * N;
+     const float* k = key + row_offset;
+-    const float* q = hidden + row_offset;
++    const RT* q = hidden + row_offset;
+     const float* gk = gamma_key + size_t(blockIdx.x % H) * N;
+     const float* gq = gamma_query + size_t(blockIdx.x % H) * N;
+     const float sk = rms_scale([&](int c) { return k[c]; }, sums_k);
+-    const float sq = rms_scale([&](int c) { return q[c]; }, sums_q);
++    const float sq = rms_scale([&](int c) { return ple_hidden_load(q[c]); }, sums_q);
+     for (int col = threadIdx.x; col < N; col += 1024) {
+         nk[col] = sk * k[col] * gk[col];
+-        nq[col] = sq * q[col] * gq[col];
++        nq[col] = sq * ple_hidden_load(q[col]) * gq[col];
+     }
+     __syncthreads();
+     float sum = 0;
+@@ -140,8 +148,9 @@
+     for (int col = threadIdx.x; col < N; col += 1024) output[row * N + col] = scale * __fmul_rn(v[col], g) * gm[col];
+ }
+ // the dilated conv (taps 9, 6, 3 tokens back and this one) and the residual; a tap before the chunk reads the history
++template<class RT>
+ __global__ void conv_residual_batch_kernel(const float* history, const float* normalized, const uint16_t* weights,
+-                                           float* hidden, const float* value, const float* gate, int T) {
++                                           RT* hidden, const float* value, const float* gate, int T) {
+     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+     if (i >= size_t(T) * D) return;
+     const int t = int(i / D), c = int(i % D);
+@@ -156,7 +165,7 @@
+         sum = k == 0 ? term : __fadd_rn(sum, term);
+     }
+     const float activation = sum / (1.0f + expf(-sum));
+-    hidden[i] = __fadd_rn(hidden[i], __fadd_rn(gated, activation));
++    ple_hidden_store(hidden[i],__fadd_rn(ple_hidden_load(hidden[i]), __fadd_rn(gated, activation)));
+ }
+ // the history after the chunk: the last nine normalized rows (older ones from the history when T < 9)
+ __global__ void history_batch_kernel(float* history, const float* normalized, int T) {
+@@ -394,17 +403,28 @@
+     launch_check();
+ }
+ 
+-void native_ple_postops_batch(const float* key, float* hidden, const float* value, float* history, const PleWeights& w,
++template<class RT>
++void native_ple_postops_batch_impl(const float* key, RT* hidden, const float* value, float* history, const PleWeights& w,
+                               float* query_norm, float* gate, int T, void* stream) {
+     if (!stream || T <= 0 || !key || !hidden || !value || !history || !query_norm || !gate)
+         throw std::invalid_argument("native PLE postops batch: null input or empty batch");
+     auto st = static_cast<cudaStream_t>(stream);
+     const unsigned rows = unsigned(T) * H;
+     const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
+-    gate_norm_kernel<<<rows, 1024, 0, st>>>(key, hidden, w.norm_key, w.norm_query, gate, 1.0f / std::sqrt(float(N)));
++    gate_norm_kernel<RT><<<rows, 1024, 0, st>>>(key, hidden, w.norm_key, w.norm_query, gate, 1.0f / std::sqrt(float(N)));
+     rms_gated_kernel<<<rows, 1024, 0, st>>>(value, gate, w.norm_conv, query_norm);
+-    conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, value, gate, T);
++    conv_residual_batch_kernel<RT><<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, value, gate, T);
+     history_batch_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, T);
+     launch_check();
+ }
++void native_ple_postops_batch(const float* key,float* hidden,const float* value,float* history,
++                              const PleWeights& w,float* query_norm,float* gate,int T,void* stream) {
++    native_ple_postops_batch_impl(key,hidden,value,history,w,query_norm,gate,T,stream);
++}
++#if PLE_N == 2048
++void native_ple_postops_batch_bf16(const float* key,uint16_t* hidden,const float* value,float* history,
++                                   const PleWeights& w,float* query_norm,float* gate,int T,void* stream) {
++    native_ple_postops_batch_impl(key,hidden,value,history,w,query_norm,gate,T,stream);
++}
++#endif
+ } // namespace PLE_NS
+--- a/src/models/qwen4exp/kernels/ngram.cpp
++++ b/src/models/qwen4exp/kernels/ngram.cpp
+@@ -765,6 +765,37 @@
+     return true;
+ }
+ 
++
++bool PleTable::gather_compact_iq4_rows(const uint32_t* rows,size_t n_tokens,uint8_t* out,
++                                       std::string& err,std::atomic<uint64_t>* completed) {
++    if(!compact_iq4_ready()||!rows||!out||!n_tokens||n_tokens>65536) {
++        err="PLE compact prompt: unsupported layout or row count";return false;
++    }
++    const size_t n=n_tokens*PLE_N_HEADS;
++    if(impl_->mode==PleIo::Direct) {
++        const auto ticket=impl_->reader.issue(rows,n,out);
++        if(!impl_->reader.collect(ticket,err,completed))return false;
++    } else {
++        if(!impl_->data){err="PLE compact prompt: no mapped table";return false;}
++        constexpr size_t step=256;
++        for(size_t a=0;a<n;a+=step) {
++            const size_t end=std::min(n,a+step);
++            if(!impl_->locked && impl_->ram.data()==nullptr)
++                basalt::ngram::prefetch_mapped_rows(impl_->data,impl_->n_rows,72,rows+a,end-a);
++            for(size_t i=a;i<end;++i) {
++                uint8_t* dst=out+i*72;
++                if(rows[i]<impl_->n_rows)std::memcpy(dst,impl_->data+(size_t)rows[i]*72,72);
++                else for(int b=0;b<4;++b) {
++                    dst[b*18]=dst[b*18+1]=0;
++                    std::memset(dst+b*18+2,0x88,16);
++                }
++            }
++        }
++    }
++    impl_->bytes_read+=(uint64_t)n*72;
++    return true;
++}
++
+ void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_delay_us(us); }
+ void PleTable::rearm_keepalive() { impl_->reader.rearm_keepalive(); }
+ 
+--- a/src/models/qwen4exp/kernels/ple_dev.cu
++++ b/src/models/qwen4exp/kernels/ple_dev.cu
+@@ -186,4 +186,10 @@
+     if(e!=cudaSuccess)throw std::runtime_error(std::string("PLE compact: ")+cudaGetErrorString(e));
+ }
+ 
++void ple_compact_iq4_prefill(const uint8_t* raw,int T,float* out,void* stream) {
++    if(!raw||!out||T<1||T>65536)throw std::invalid_argument("PLE compact prompt: invalid rows");
++    ple_compact_iq4_kernel<<<T*16,128,0,(cudaStream_t)stream>>>(raw,out);
++    const auto e=cudaGetLastError();
++    if(e!=cudaSuccess)throw std::runtime_error(std::string("PLE compact prompt: ")+cudaGetErrorString(e));
++}
+ }  // namespace basalt::kernels
+--- a/src/models/qwen4exp/prefill/expert_stream.cpp
++++ b/src/models/qwen4exp/prefill/expert_stream.cpp
+@@ -138,7 +138,7 @@
+             if (k < kend && seq[k].e == e) {
+                 const int sl = (int) (k % (size_t) m.ring);
+                 wait_issued(k);
+-                if (!group_gather) {
++                if (!group_gather || in_place) {
+                     cudaStreamWaitEvent(m.cs, m.copied[sl], 0);
+                 }
+                 if (!compute(j, m.stage_dev[sl], sl)) return false;
+--- a/src/models/qwen4exp/prefill/experts.cpp
++++ b/src/models/qwen4exp/prefill/experts.cpp
+@@ -1,3 +1,4 @@
++#include "basalt/core/diag.hpp"
+ #include "experts.hpp"
+ #include "basalt/core/progress.hpp"
+ #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+@@ -36,6 +37,22 @@
+     if (!cpu_start()) return false;
+     prepare_products();
+     if (!peer_experts()) return false;
++#if BASALT_CUDA_CC == 86
++    // A native layer's expert codec is uniform by role. MMQ already uses
++    // grouped Tensor-Core products. Avoid a second HBM weight copy only
++    // when the entire streamed order is present (no release_to holes).
++    if(group_gather && !mx8_l && !fp4_l && N==2048 && FF==512 &&
++       m.ring>=2*MMQ_GROUP && order.size()==(size_t)m.g->n_expert &&
++       basalt::core::exp_flag("sm86_pf_mmq_inplace",0)==1 &&
++       mmq::read_past_bytes(mmq_gt,N)==0 &&
++       mmq::read_past_bytes(mmq_ut,N)==0 &&
++       mmq::read_past_bytes(mmq_dt,FF)==0 &&
++       lay.fmt[(size_t)l].tail==0) {
++        bool full=true;
++        for(size_t j=0;j<order.size();++j)full=full && order[j]==(int32_t)j;
++        if(full)in_place=true;
++    }
++#endif
+     if (!start_staging()) return false;
+     return walk();
+ }
+--- a/src/models/qwen4exp/prefill/experts.hpp
++++ b/src/models/qwen4exp/prefill/experts.hpp
+@@ -242,7 +242,7 @@
+     // The staged and resident walk's MMQ groups read their experts in place, through a table of matrix pointers
+     // (mmq::point_group), where no product reads a byte past a matrix's last row; a slot of the staging ring is given
+     // back after the group's down product.
+-    const bool in_place = use_mmq && !fp4_l && !stream_all && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax &&
++    bool in_place = use_mmq && !fp4_l && !stream_all && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax &&
+                           mmq::read_past_bytes(mmq_gt, N) == 0 && mmq::read_past_bytes(mmq_ut, N) == 0 &&
+                           mmq::read_past_bytes(mmq_dt, FF) == 0;
+     mmq::GatherGroup gg;
+--- a/src/models/qwen4exp/prefill/gdn.cpp
++++ b/src/models/qwen4exp/prefill/gdn.cpp
+@@ -1,3 +1,4 @@
++#include "basalt/core/diag.hpp"
+ #include "run.hpp"
+ #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+ #include "basalt/models/qwen4exp/decode/mtp.hpp"
+@@ -19,7 +20,12 @@
+     float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
+     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+     // qkv and z leave the product as BF16 rows (the int8 tensor cores' or, for native Q6_K blocks, the FP16 product's)
+-    if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_qkv.weight", wqkv, m.qkv}, {"attn_gate.weight", wg, m.z}},
++    const bool paired = g.native_dense && basalt::core::exp_flag("sm86_pf_gdn_pair",0)==1 &&
++        wqkv->native_data && wg->native_data && wqkv->native_type==wg->native_type &&
++        wqkv->ne0==wg->ne0 &&
++        m.gemm.native_gdn_pair(m.mixed_h,wqkv->native_type,wqkv->native_data,wg->native_data,
++                              m.qkv,m.z,T,wqkv->ne0,wqkv->ne1,wg->ne1);
++    if (!paired && !dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_qkv.weight", wqkv, m.qkv}, {"attn_gate.weight", wg, m.z}},
+                     err, i8::Epilogue::StoreBF16))
+         return false;
+     if (wa->i8 == nullptr && wb->i8 == nullptr && wa->kind == core::WeightKind::Bf16InF32 &&
+--- a/src/models/qwen4exp/prefill/gemm.cu
++++ b/src/models/qwen4exp/prefill/gemm.cu
+@@ -762,6 +762,15 @@
+     const int64_t r = i / width, c = i % width;
+     dst[r * ldy + c] = __bfloat16_as_ushort(__float2bfloat16_rn(src[i]));
+ }
++__global__ void narrow_gdn_pair_kernel(const float* __restrict__ src,
++    uint16_t* __restrict__ q,uint16_t* __restrict__ z,int64_t T,int64_t Q,int64_t Z) {
++    const int64_t i=(int64_t)blockIdx.x*blockDim.x+threadIdx.x;
++    const int64_t width=Q+Z;
++    if(i>=T*width)return;
++    const int64_t r=i/width,c=i%width;
++    const uint16_t v=__bfloat16_as_ushort(__float2bfloat16_rn(src[i]));
++    if(c<Q)q[r*Q+c]=v;else z[r*Z+c-Q]=v;
++}
+ __global__ void bf16_to_f16_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ out, int64_t n) {
+     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+     if (i >= n) return;
+@@ -808,6 +817,32 @@
+     }
+ }
+ 
++bool Gemm::native_gdn_pair(const uint16_t* X,int type,const void* Wq,const void* Wz,
++                           uint16_t* Yq,uint16_t* Yz,int64_t T,int64_t K,int64_t Q,int64_t Z) {
++#if BASALT_CUDA_CC == 86
++    if(!X||!Wq||!Wz||!Yq||!Yz||!scratch_||!nat_||T<32||
++       K!=2048||Q!=8192||Z!=4096||(type!=12&&type!=13&&type!=23)||
++       scratch_elems_<(Q+Z)*K||nat_elems_<(Q+Z)*32)return false;
++    basalt::kernels::dequant_f16(type,Wq,0,Q,K,scratch_,stream_);
++    basalt::kernels::dequant_f16(type,Wz,0,Z,K,scratch_+Q*K,stream_);
++    const int64_t tb=nat_elems_/(Q+Z);
++    for(int64_t t0=0;t0<T;t0+=tb) {
++        const int64_t m=std::min(tb,T-t0);
++        f16(X+t0*K,scratch_,nat_,m,Q+Z,K,Q+Z);
++        narrow_gdn_pair_kernel<<<blocks_of(m*(Q+Z)),256,0,(cudaStream_t)stream_>>>(
++            nat_,Yq+t0*Q,Yz+t0*Z,m,Q,Z);
++        const auto e=cudaGetLastError();
++        if(e!=cudaSuccess) {
++            basalt::log::error("basalt","prefill GDN pair: %s",cudaGetErrorString(e));
++            std::exit(1);
++        }
++    }
++    return true;
++#else
++    return false;
++#endif
++}
++
+ void bf16_to_f16(const uint16_t* in, uint16_t* out, int64_t n, void* stream) {
+     if (n > 0) bf16_to_f16_kernel<<<blocks_of(n), 256, 0, (cudaStream_t) stream>>>(in, out, n);
+ }
+--- a/src/models/qwen4exp/prefill/layout.cpp
++++ b/src/models/qwen4exp/prefill/layout.cpp
+@@ -1,3 +1,4 @@
++#include "sm86_ple_prefill.hpp"
+ #include "state.hpp"
+ #include "layout.hpp"
+ #include "basalt/prefill/i8_gemm.hpp"
+@@ -500,7 +501,8 @@
+         m.stage_live[i] = false;                        // a new buffer: nothing of an earlier layout to wait for
+         m.used_of[i] = i;
+     }
+-    m.ple_emb = o.take<float>(T * N, ok);
++    m.ple_compact=compact_ple_prefill(g.n_embd,ss.ple.table);
++    m.ple_emb = reinterpret_cast<float*>(o.take<uint8_t>(ple_upload_bytes(T,N,m.ple_compact),ok));
+     m.ple_norm = o.take<float>((size_t) basalt::kernels::ple_hc_dim(), ok);
+     take_stage(o, ss, s, m.stage, ok);
+     m.T = (int64_t) T;
+@@ -588,7 +590,7 @@
+         o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES, ok);
+     }
+     for (int i = 0; i < ring_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
+-    f(T * N);
++    o.take<uint8_t>(ple_upload_bytes(T,N,compact_ple_prefill(g.n_embd,ss.ple.table)),ok);
+     f((size_t) basalt::kernels::ple_hc_dim());
+     basalt::kernels::KvHostPools stage;
+     take_stage(o, ss, s, stage, ok);
+--- a/src/models/qwen4exp/prefill/ple.cpp
++++ b/src/models/qwen4exp/prefill/ple.cpp
+@@ -1,3 +1,5 @@
++#include "sm86_ple_prefill.hpp"
++#include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
+ #include "run.hpp"
+ #include "basalt/core/progress_wait.hpp"
+ #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+@@ -33,6 +35,10 @@
+             pv[0] = pv[1];
+             pv[1] = tok;
+         }
++        if(m.ple_compact)
++            return ss.ple.table->gather_compact_iq4_rows(ids+a*basalt::kernels::PLE_N_HEADS,
++                (size_t)(b-a),reinterpret_cast<uint8_t*>(m.ple_emb_host[buf])+a*kCompactPleToken,
++                pe,&ple_completed[buf]);
+         return ss.ple.table->gather_rows(ids + a * basalt::kernels::PLE_N_HEADS, (size_t) (b - a),
+                                          m.ple_emb_host[buf] + a * N, pe, &ple_completed[buf]);
+     };
+@@ -71,7 +77,7 @@
+     side = side && m.ple_go != nullptr && m.ple_pageable[ple_buf].empty();
+     cudaStream_t const up = side ? m.copy : m.cs;
+     if ((side && (cudaEventRecord(m.ple_go, m.cs) != cudaSuccess || cudaStreamWaitEvent(m.copy, m.ple_go) != cudaSuccess)) ||
+-        cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, up) !=
++        cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], ple_upload_bytes((size_t)T,N,m.ple_compact), cudaMemcpyHostToDevice, up) !=
+             cudaSuccess ||
+         cudaEventRecord(m.ple_copied[ple_buf], up) != cudaSuccess) {
+         err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+@@ -128,6 +134,10 @@
+ 
+ bool Prefill::Run::Chunk::ple_layer(int64_t l) {
+     if (l != 1 || !ple_on) return true;
++    // Keep the chunk's BF16 residual when the batched postops can read it.
++    if(ple_batch && N==2048 && BASALT_CUDA_CC==86 &&
++       basalt::core::exp_flag("sm86_pf_ple_hc_bf16",0)==1)
++        return ple_rows();
+     // the PLE block works on the FP32 rows
+     r_widen(m.Rb, T * D, m.cs);
+     const bool ok = ple_rows();
+@@ -142,7 +152,7 @@
+         const auto tp = Clock::now();
+         const basalt::kernels::PleWeights& pw = ss.ple.w;
+         const int64_t HD = basalt::kernels::ple_hc_dim();
+-        const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * 2 + 4096;
++        const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * 2 + 4096 + (m.ple_compact?(uint64_t)N*4:0);
+         const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
+         for (int64_t s0 = 0; s0 < T; s0 += SB) {
+             const int64_t nb = std::min(SB, T - s0);
+@@ -153,7 +163,16 @@
+             float* val = carve_f((size_t) nb * N);
+             float* gate = carve_f((size_t) nb * 4);
+             uint16_t* e16 = (uint16_t*) carve_f((size_t) nb * N / 2);
+-            const float* emb = m.ple_emb + s0 * N;
++            const float* emb = nullptr;
++            if(m.ple_compact) {
++                float* decoded=carve_f((size_t)nb*N);
++                try {
++                    basalt::kernels::ple_compact_iq4_prefill(
++                        reinterpret_cast<const uint8_t*>(m.ple_emb)+(size_t)s0*kCompactPleToken,
++                        (int)nb,decoded,m.cs);
++                } catch(const std::exception& e){err=std::string("prefill PLE compact: ")+e.what();return false;}
++                emb=decoded;
++            } else emb=m.ple_emb+s0*N;
+             if (pw.key_bf16 != nullptr) {
+                 to_bf16(emb, e16, nb * N, m.cs);
+                 m.gemm.bf16(e16, pw.key_bf16, key, nb, HD, N);
+@@ -164,6 +183,10 @@
+             }
+             m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
+             try {
++                if(N==2048 && BASALT_CUDA_CC==86 &&
++                   basalt::core::exp_flag("sm86_pf_ple_hc_bf16",0)==1)
++                    basalt::kernels::native_ple_postops_batch_bf16(key,m.Rb+s0*D,val,ss.ple.hist,pw,qn,gate,(int)nb,m.cs);
++                else
+                 basalt::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gate, (int) nb, m.cs);
+             } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
+         }
+@@ -175,7 +198,14 @@
+             po.normalized = m.ple_norm;
+             po.result = m.R + t * D;
+             try {
+-                basalt::kernels::ple_block(m.ple_emb + t * N, m.R + t * D, ss.ple.hist, ss.ple.w, po,
++                const float* emb=nullptr;
++                if(m.ple_compact) {
++                    float* decoded=reinterpret_cast<float*>(m.region);
++                    basalt::kernels::ple_compact_iq4_prefill(
++                        reinterpret_cast<const uint8_t*>(m.ple_emb)+(size_t)t*kCompactPleToken,1,decoded,m.cs);
++                    emb=decoded;
++                } else emb=m.ple_emb+t*N;
++                basalt::kernels::ple_block(emb, m.R + t * D, ss.ple.hist, ss.ple.w, po,
+                                            ss.ple.scratch, m.cs);
+             } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
+             basalt::kernels::ple_history_advance(ss.ple.hist, m.ple_norm, m.cs);
+--- a/src/models/qwen4exp/prefill/run.hpp
++++ b/src/models/qwen4exp/prefill/run.hpp
+@@ -64,7 +64,7 @@
+     // the PLE block batched over the chunk: a BF16 or GGUF-native key (else token by token)
+     const bool ple_batch = ple_on &&
+                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
+-                           m.region_bytes / ((uint64_t) (3 * basalt::kernels::ple_hc_dim() + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
++                           m.region_bytes / ((uint64_t) (3 * basalt::kernels::ple_hc_dim() + N + 4) * 4 + (uint64_t) N * 2 + 4096 + (m.ple_compact?(uint64_t)N*4:0)) >= 64;
+     const int32_t prev0[2] = {prev[0], prev[1]};
+     std::atomic<uint64_t> ple_completed[2]{};
+     std::string ple_next_err;
+--- /dev/null
++++ b/src/models/qwen4exp/prefill/sm86_ple_prefill.hpp
+@@ -0,0 +1,19 @@
++#pragma once
++#include "basalt/core/diag.hpp"
++#include "basalt/models/qwen4exp/kernels/ngram.hpp"
++#include <cstddef>
++#include <cstdint>
++namespace basalt::prefill::detail {
++constexpr size_t kCompactPleToken=16*72;
++inline bool compact_ple_prefill(int64_t embd,const basalt::kernels::PleTable* table) {
++#if BASALT_CUDA_CC == 86
++    return embd==2048 && table && table->compact_iq4_ready() &&
++           basalt::core::exp_flag("sm86_pf_ple_compact",0)==1;
++#else
++    (void)embd;(void)table;return false;
++#endif
++}
++inline size_t ple_upload_bytes(size_t T,int64_t N,bool compact) {
++    return T*(compact?kCompactPleToken:(size_t)N*sizeof(float));
++}
++}
+--- a/src/models/qwen4exp/prefill/state.hpp
++++ b/src/models/qwen4exp/prefill/state.hpp
+@@ -142,7 +142,8 @@
+     int64_t ahead_layer[2] = {-1, -1};
+     cudaEvent_t ahead_ev = nullptr;          // where on the compute stream the copies ahead may start
+     // PLE
+-    float* ple_emb = nullptr;
++    float* ple_emb = nullptr; // FP32 rows or compact bytes when ple_compact
++    bool ple_compact = false;
+     std::vector<float> ple_pageable[2];      // the fallback when no more RAM can be pinned
+     float* ple_emb_host[2] = {};             // pinned, double-buffered: the next chunk's rows are read while this
+     cudaEvent_t ple_go = nullptr;            // the compute stream's point the side upload of the rows starts after
+--- a/tests/models/qwen4exp/kernels/ple_dev_parity.cpp
++++ b/tests/models/qwen4exp/kernels/ple_dev_parity.cpp
+@@ -76,7 +76,52 @@
+     std::printf("PLE compact %s: %d/%d failures\n",direct?"Direct":"Mmap",bad,2*rounds);
+     return bad?1:0;
+ }
++
++static int compact_prompt_parity(const char* pack,bool direct) {
++    auto ck=[](cudaError_t e,const char* why){
++        if(e!=cudaSuccess){std::fprintf(stderr,"%s: %s\n",why,cudaGetErrorString(e));std::exit(2);}
++    };
++    basalt::core::ModelFile mf;std::string err;
++    if(!mf.open(pack,err)||!mf.load_meta(err)||!mf.register_gguf_view(err)){
++        std::fprintf(stderr,"%s\n",err.c_str());return 2;
++    }
++    PleConsts c;err=ple_consts_from_meta(basalt::GgufFile(pack),c);
++    if(!err.empty()){std::fprintf(stderr,"%s\n",err.c_str());return 2;}
++    PleTable table;PleIoOptions io;io.mode=direct?PleIo::Direct:PleIo::Mmap;io.lock=false;io.consts=c;
++    if(!table.open(pack,err,io)||!table.compact_iq4_ready()){
++        std::fprintf(stderr,"compact A3B table required: %s\n",err.c_str());return 2;
++    }
++    uint8_t* d_raw=nullptr;float* out=nullptr;
++    ck(cudaMalloc((void**)&d_raw,128*16*72),"raw");ck(cudaMalloc((void**)&out,128*2048*4),"out");
++    cudaStream_t cs;ck(cudaStreamCreateWithFlags(&cs,cudaStreamNonBlocking),"stream");
++    std::mt19937 rng(86);int bad=0;
++    for(int T:{16,31,64,128}) {
++        std::vector<uint32_t> rows(T*16);
++        int32_t prev[2]={-1,c.eos};
++        for(int i=0;i<T;++i){
++            int32_t tok=i%11==0?c.eos:(int32_t)(rng()%248320);
++            ngram_rows(&tok,prev,1,c,rows.data()+i*16);
++            prev[0]=prev[1];prev[1]=tok;
++        }
++        rows[0]=0xffffffffu;rows[1]=rows[2];
++        std::vector<uint8_t> raw(T*16*72);std::vector<float> ref(T*2048),got(T*2048);
++        if(!table.gather_rows(rows.data(),T,ref.data(),err)||
++           !table.gather_compact_iq4_rows(rows.data(),T,raw.data(),err)){
++            std::fprintf(stderr,"%s\n",err.c_str());return 2;
++        }
++        ck(cudaMemcpyAsync(d_raw,raw.data(),raw.size(),cudaMemcpyHostToDevice,cs),"upload");
++        ple_compact_iq4_prefill(d_raw,T,out,cs);
++        ck(cudaStreamSynchronize(cs),"prompt unpack");
++        ck(cudaMemcpy(got.data(),out,got.size()*4,cudaMemcpyDeviceToHost),"download");
++        const bool ok=std::memcmp(ref.data(),got.data(),ref.size()*4)==0;
++        bad+=!ok;std::printf("PLE_PREFILL %s T=%d %s\n",direct?"Direct":"Mmap",T,ok?"BITWISE":"FAIL");
++    }
++    cudaStreamDestroy(cs);cudaFree(d_raw);cudaFree(out);return bad?1:0;
++}
+ int main(int argc, char** argv) {
++    if(argc==3 && (!std::strcmp(argv[2],"--compact-prefill")||!std::strcmp(argv[2],"--compact-prefill-direct")))
++        return compact_prompt_parity(argv[1],!std::strcmp(argv[2],"--compact-prefill-direct"));
++
+     if(argc>=3 && (std::strcmp(argv[2],"--compact")==0 || std::strcmp(argv[2],"--compact-direct")==0))
+         return compact_parity(argv[1],std::strcmp(argv[2],"--compact-direct")==0,argc>3?std::atoi(argv[3]):64);
+ 
+--- a/tests/models/qwen4exp/kernels/ple_win_parity.cpp
++++ b/tests/models/qwen4exp/kernels/ple_win_parity.cpp
+@@ -1,3 +1,4 @@
++#include "basalt/models/qwen4exp/shape.hpp"
+ // tests/models/qwen4exp/kernels/ple_win_parity.cpp - native_ple_window against the verify window's per-row chain (native_gr_post,
+ // ple_block_projected, ple_history_advance, the history copy), bitwise, for windows of 1..7 rows; then both forms
+ // captured as graphs and timed at T = 1..4.
+@@ -46,7 +47,60 @@
+ }
+ }  // namespace
+ 
++
++static int ple_hc_bf16_parity() {
++    using namespace basalt::models::qwen4exp;
++    active_shape_index_ref()=kA3bShape;
++    constexpr int N=2048,D=8192,H=4,HS=9*D,MT=128;
++    std::mt19937 rng(87);std::normal_distribution<float> nd(0.f,1.f);
++    auto randv=[&](size_t n,float sc,float off) {
++        std::vector<float> v(n);for(auto& x:v)x=off+sc*nd(rng);return v;
++    };
++    auto narrow=[](float f){uint32_t u;std::memcpy(&u,&f,4);u+=0x7fff+((u>>16)&1);return(uint16_t)(u>>16);};
++    auto widen=[](uint16_t h){uint32_t u=(uint32_t)h<<16;float f;std::memcpy(&f,&u,4);return f;};
++    auto hr=randv((size_t)MT*D,1.f,0.f);std::vector<uint16_t> hb(hr.size());
++    for(size_t i=0;i<hr.size();++i){hb[i]=narrow(hr[i]);hr[i]=widen(hb[i]);}
++    auto hh=randv(HS,.4f,0.f);
++    auto* r=dalloc<float>(hr.size());auto* rb=dalloc<uint16_t>(hb.size());
++    auto* hist=dalloc<float>(HS);auto* key=dalloc<float>((size_t)MT*D);
++    auto* value=dalloc<float>((size_t)MT*N);auto* qn=dalloc<float>((size_t)MT*D);
++    auto* gate=dalloc<float>(MT*H);auto* nk=dalloc<float>(D);auto* nq=dalloc<float>(D);auto* nc=dalloc<float>(D);
++    auto* cw=dalloc<uint16_t>(D*4);
++    std::vector<uint16_t> hc(D*4);for(auto& x:hc)x=__half_as_ushort(__float2half(.2f*nd(rng)));
++    up(key,randv((size_t)MT*D,.2f,0.f));up(value,randv((size_t)MT*N,.3f,0.f));
++    up(nk,randv(D,.1f,1.f));up(nq,randv(D,.1f,1.f));up(nc,randv(D,.1f,1.f));up(cw,hc);
++    k::PleWeights w;w.norm_key=nk;w.norm_query=nq;w.norm_conv=nc;w.conv1d_f16=cw;
++    cudaStream_t cs;ck(cudaStreamCreateWithFlags(&cs,cudaStreamNonBlocking),"stream");
++    int failures=0,cases=0;
++    for(int T:{1,8,31,64,127,128}) {
++        up(r,hr);up(hist,hh);
++        k::native_ple_postops_batch(key,r,value,hist,w,qn,gate,T,cs);
++        ck(cudaStreamSynchronize(cs),"FP32 ref");
++        auto fr=down(r,(size_t)T*D);auto h0=down(hist,HS);auto q0=down(qn,(size_t)T*D);auto g0=down(gate,T*H);
++        std::vector<uint16_t> ref(fr.size());for(size_t i=0;i<fr.size();++i)ref[i]=narrow(fr[i]);
++        auto reset=[&]{up(rb,hb);up(hist,hh);};
++        auto launch=[&]{k::native_ple_postops_batch_bf16(key,rb,value,hist,w,qn,gate,T,cs);};
++        auto equal=[&]{
++            ck(cudaStreamSynchronize(cs),"BF16 PLE done");
++            return down(rb,ref.size())==ref && ndiff(h0,down(hist,HS))==0 &&
++                ndiff(q0,down(qn,(size_t)T*D))==0 && ndiff(g0,down(gate,T*H))==0;
++        };
++        reset();launch();bool ok=equal();++cases;failures+=!ok;
++        cudaGraph_t graph{};cudaGraphExec_t ge{};
++        ck(cudaStreamBeginCapture(cs,cudaStreamCaptureModeThreadLocal),"capture");
++        launch();ck(cudaStreamEndCapture(cs,&graph),"end");
++        ck(cudaGraphInstantiate(&ge,graph,0),"instantiate");
++        for(int j=0;j<2;++j){reset();ck(cudaGraphLaunch(ge,cs),"replay");bool pass=equal();ok&=pass;++cases;failures+=!pass;}
++        cudaGraphExecDestroy(ge);cudaGraphDestroy(graph);
++        std::printf("PLE_HC BF16 T=%d %s\n",T,ok?"BITWISE":"FAIL");
++    }
++    cudaStreamDestroy(cs);
++    for(void* p:{(void*)r,(void*)rb,(void*)hist,(void*)key,(void*)value,(void*)qn,(void*)gate,(void*)nk,(void*)nq,(void*)nc,(void*)cw})cudaFree(p);
++    std::printf("PLE_HC %d/%d failures\n",failures,cases);return failures?1:0;
++}
+ int main(int argc, char** argv) {
++    if(argc==2 && !std::strcmp(argv[1],"--hc-bf16-prefill"))return ple_hc_bf16_parity();
++
+     const int iters = argc > 1 ? std::atoi(argv[1]) : 500;
+     constexpr int N = k::NG_N_EMBD, H = k::NG_HC, D = k::NG_HC_DIM, HS = k::NG_HIST * k::NG_HC_DIM, MT = 8;
+     std::mt19937 rng(23);
+--- a/tests/models/qwen4exp/prefill/prefill_mmq_kq_test.cpp
++++ b/tests/models/qwen4exp/prefill/prefill_mmq_kq_test.cpp
+@@ -548,7 +548,64 @@
+ }
+ }  // namespace
+ 
++
++static int gdn_pair_parity() {
++    constexpr int I=2048,Q=8192,Z=4096,MT=256;
++    std::mt19937 rng(86);std::normal_distribution<float> nd(0.f,.5f);
++    cudaStream_t cs;ck(cudaStreamCreateWithFlags(&cs,cudaStreamNonBlocking),"GDN stream");
++    int failures=0,cases=0;
++    {
++        basalt::prefill::Gemm gm;std::string err;
++        if(!gm.init(cs,32ll<<20,err))throw std::runtime_error(err);
++        // Keep the product temporary at the actual baseline-sized slab.
++        Dev scratch((size_t)256*Q*4),x((size_t)MT*I*2);
++        gm.bind_native(scratch.as<float>(),(int64_t)256*Q);
++        std::vector<uint16_t> hx((size_t)MT*I);
++        for(auto& h:hx)h=ggml_fp32_to_fp16(nd(rng));
++        ck(cudaMemcpyAsync(x.p,hx.data(),hx.size()*2,cudaMemcpyHostToDevice,cs),"input");
++        Dev q0((size_t)MT*Q*2),z0((size_t)MT*Z*2),q1((size_t)MT*Q*2),z1((size_t)MT*Z*2);
++        auto f32=[](uint16_t h){uint32_t u=(uint32_t)h<<16;float f;std::memcpy(&f,&u,4);return f;};
++        auto err_rms=[&](Dev& a,Dev& b,size_t n) {
++            std::vector<uint16_t> h0(n),h1(n);
++            ck(cudaMemcpy(h0.data(),a.p,n*2,cudaMemcpyDeviceToHost),"download ref");
++            ck(cudaMemcpy(h1.data(),b.p,n*2,cudaMemcpyDeviceToHost),"download pair");
++            double d=0,r=0;
++            for(size_t i=0;i<n;++i) {
++                const double u=f32(h0[i]),v=f32(h1[i]);
++                if(!std::isfinite(u)||!std::isfinite(v))return 1e9;
++                d+=(u-v)*(u-v);r+=u*u;
++            }
++            return std::sqrt(d/std::max(r,1e-30));
++        };
++        for(int type:{12,13,23}) {
++            auto gt=(ggml_type)type;
++            std::vector<uint8_t>wq((size_t)Q*ggml_row_size(gt,I)),wz((size_t)Z*ggml_row_size(gt,I));
++            fill_matrix(wq.data(),gt,Q,I,rng);fill_matrix(wz.data(),gt,Z,I,rng);
++            Dev dq(wq.size()),dz(wz.size());
++            ck(cudaMemcpyAsync(dq.p,wq.data(),wq.size(),cudaMemcpyHostToDevice,cs),"Q weights");
++            ck(cudaMemcpyAsync(dz.p,wz.data(),wz.size(),cudaMemcpyHostToDevice,cs),"Z weights");
++            for(int T:{32,64,127,256}) {
++                gm.native_bf16(x.as<uint16_t>(),type,dq.p,q0.as<uint16_t>(),T,Q,I);
++                gm.native_bf16(x.as<uint16_t>(),type,dz.p,z0.as<uint16_t>(),T,Z,I);
++                const bool ran=gm.native_gdn_pair(x.as<uint16_t>(),type,dq.p,dz.p,
++                    q1.as<uint16_t>(),z1.as<uint16_t>(),T,I,Q,Z);
++                ck(cudaStreamSynchronize(cs),"GDN products");
++                const double e0=ran?err_rms(q0,q1,(size_t)T*Q):1e9;
++                const double e1=ran?err_rms(z0,z1,(size_t)T*Z):1e9;
++                const bool ok=e0<=.003&&e1<=.003;
++                ++cases;failures+=!ok;
++                std::printf("GDN_PAIR type=%d T=%d relrms Q=%g Z=%g %s\n",type,T,e0,e1,ok?"PASS":"FAIL");
++            }
++        }
++        ck(cudaStreamSynchronize(cs),"finish");
++    }
++    cudaStreamDestroy(cs);
++    std::printf("GDN_PAIR %d/%d failures\n",failures,cases);
++    return failures?1:0;
++}
+ int main(int argc, char** argv) {
++    if(argc==2 && !std::strcmp(argv[1],"--gdn-pair"))return gdn_pair_parity();
++
+     try {
+         int n_dev = 0;
+         if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {

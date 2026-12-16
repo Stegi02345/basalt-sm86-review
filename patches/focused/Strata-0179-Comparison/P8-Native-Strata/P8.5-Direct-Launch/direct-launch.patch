@@ -1,0 +1,129 @@
+--- a/src/program/cli/startup.cpp
++++ b/src/program/cli/startup.cpp
+@@ -8,6 +8,9 @@
+ #include "basalt/log.hpp"
+ #include "basalt/model/adapter.hpp"
+ #include "basalt/platform/memory.hpp"
++#include "basalt/platform/file.hpp"
++#include <filesystem>
++#include <algorithm>
+ #include "basalt/platform/process.hpp"
+ #include "basalt/platform/system.hpp"
+ #include "basalt/program/grammar/tool_form.hpp"
+@@ -21,6 +24,46 @@
+ namespace basalt::program::cli {
+ 
+ namespace {
++
++// Resolve an explicitly prepared dense companion. The routed experts and PLE
++// remain in the original files. No conversion, subprocess or build at launch.
++bool resolve_native_strata(std::string& path, std::string& err) {
++    if (path.size()<7 || path.compare(path.size()-7,7,".strata")!=0) return true;
++    const basalt::core::FileRange src(path);
++    uint8_t magic[8]{};
++    if (!basalt::core::read_range_at(src,0,magic,8,err) ||
++        std::memcmp(magic,"STRATA\0\1",8)!=0) {
++        err="native Strata: invalid input container"; return false;
++    }
++    const basalt::core::FileRange link(path+".basalt-link");
++    if (!link.exists() || link.size()==0 || link.size()>16384) {
++        err="native Strata: prepare a matching dense companion and .strata.basalt-link first";
++        return false;
++    }
++    std::vector<uint8_t> bytes;
++    if (!basalt::core::read_range(link,bytes,err)) return false;
++    std::string target(bytes.begin(),bytes.end());
++    while (!target.empty() && (target.back()=='\r'||target.back()=='\n')) target.pop_back();
++    if (target.empty() || target.find_first_of("\r\n")!=std::string::npos ||
++        target.find('\0')!=std::string::npos ||
++        !std::filesystem::u8path(target).is_absolute()) {
++        err="native Strata: invalid dense companion link"; return false;
++    }
++    basalt::core::ModelFile pack;
++    if (!pack.open(target,err) || !pack.load_meta(err)) return false;
++    const auto* rec=pack.meta().get("native_strata_trunk");
++    const auto* p=rec?rec->get("path"):nullptr;
++    const auto* n=rec?rec->get("bytes"):nullptr;
++    const auto* h=rec?rec->get("sha256"):nullptr;
++    std::error_code ec;
++    if (!p || !p->is_string() || !n || n->type!=basalt::core::Json::Type::Int ||
++        n->neg || n->u64()!=src.size() || !h || !h->is_string() || h->s.size()!=64 ||
++        !std::filesystem::equivalent(std::filesystem::u8path(path),std::filesystem::u8path(p->s),ec) || ec) {
++        err="native Strata: dense companion does not bind this source";return false;
++    }
++    basalt::log::info("basalt","native Strata: dense companion %s",target.c_str());
++    path=std::move(target);return true;
++}
+ 
+ // Resolves the registered adapter for the pack at `path`. When `quiet` is true, errors leave `adapter` null without
+ // logging (used when `-h`/`--help` also appears in argv and may be a help request rather than a flag value).
+@@ -130,6 +173,28 @@
+     // later (`kLazyKernelsMib`).  CUDA_MODULE_LOADING=EAGER restores the up-front load; batched serving sets it (below).
+     const bool module_loading_set = std::getenv("CUDA_MODULE_LOADING") != nullptr;
+     if (!module_loading_set) basalt::platform::set_env("CUDA_MODULE_LOADING", "LAZY");
++    // Rewrite only the final --model value, preserving argument lifetime for
++    // both adapter discovery and the subsequent option parser.
++    std::vector<std::string> owned_args;
++    std::vector<char*> owned_argv;
++    int model_at=-1;
++    for(int i=1;i+1<argc;++i) {
++        if(std::strcmp(argv[i],"--model")==0) model_at=++i;
++    }
++    if(model_at>=0) {
++        std::string resolved=argv[model_at],err;
++        if(!resolve_native_strata(resolved,err)) {
++            basalt::log::error("basalt","%s",err.c_str());return 2;
++        }
++        if(resolved!=argv[model_at]) {
++            owned_args.reserve(argc);
++            for(int i=0;i<argc;++i) owned_args.emplace_back(i==model_at?resolved:std::string(argv[i]));
++            owned_argv.reserve(argc+1);
++            for(auto& a:owned_args) owned_argv.push_back(a.data());
++            owned_argv.push_back(nullptr);
++            argv=owned_argv.data();
++        }
++    }
+     program::PackIdentity identity;
+     if (const auto code = find_model(argc, argv, adapter, identity)) return *code;
+     auto fill_adapter_meta = [&](CommonOptions& opts) {
+--- a/serve/engine/modelfile.py
++++ b/serve/engine/modelfile.py
+@@ -96,11 +96,37 @@
+     vision_exe: str | None = None
+ 
+ 
++def resolve_native_strata(path: str) -> str:
++    """Resolve a prepared companion without converting any model at startup."""
++    source = Path(path)
++    if source.suffix.lower() != ".strata":
++        return path
++    source = source.resolve(strict=True)
++    with source.open("rb") as f:
++        if f.read(8) != b"STRATA\0\1":
++            raise ValueError("native Strata: invalid input container")
++    link = Path(str(source) + ".basalt-link")
++    if not link.is_file() or not 0 < link.stat().st_size <= 16384:
++        raise ValueError("native Strata: prepare a matching dense companion and .strata.basalt-link first")
++    value = link.read_text(encoding="utf-8").rstrip("\r\n")
++    if not value or any(c in value for c in "\r\n\0"):
++        raise ValueError("native Strata: invalid dense companion link")
++    target = Path(value)
++    if not target.is_absolute():
++        raise ValueError("native Strata: companion link must be absolute")
++    meta = json.loads(ModelFile(str(target)).read("meta"))
++    rec = meta.get("native_strata_trunk") or {}
++    if (not source.samefile(rec.get("path", "")) or rec.get("bytes") != source.stat().st_size
++            or not isinstance(rec.get("sha256"), str) or len(rec["sha256"]) != 64):
++        raise ValueError("native Strata: dense companion does not bind this source")
++    return str(target.resolve(strict=True))
++
++
+ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
+     """The engine settings a model implies; its `engine_words` follow its arguments as given (the engine's parser lets
+     a later flag win), its `vision` adds the sidecar or, "dynamic", the in-engine encoder (ValueError if it cannot be
+     set up)."""
+-    path, vision = spec.path, spec.vision
++    path, vision = resolve_native_strata(spec.path), spec.vision
+     mf = ModelFile(path)
+     meta = json.loads(mf.read("meta"))
+     path = os.path.abspath(path)

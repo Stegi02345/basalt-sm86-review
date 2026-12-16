@@ -1,0 +1,230 @@
+--- a/compat/q4s/q4s_dense_source.cpp
++++ b/compat/q4s/q4s_dense_source.cpp
+@@ -54,6 +54,7 @@
+     strata::artifact::StrataFileReader rd_;
+     std::mutex io_;
+     std::map<uint64_t,Row> rows_;
++    std::vector<core::VirtualReads::Span> spans_;
+     std::map<std::string,Raw> raw_;
+     uint8_t e8p_[2048]{};
+     uint64_t base_=0;
+@@ -118,7 +119,8 @@
+             base_=sec.file_offset;
+             Json m;const auto& text=rd_.manifest_json();
+             if(!core::parse_json_with_array_limit(text.data(),text.size(),m,err,4096))return false;
+-            require(str(m,"tier")=="compact","native dense supports Compact only");
++            const bool mtp=pack.meta().get("native_mtp_dense")!=nullptr;
++            require(mtp?str(m,"shard_role")=="mtp_drafter_1L":str(m,"tier")=="compact","unsupported native dense model");
+             const auto* ts=m.get("trunk_tensors");
+             require(ts&&ts->is_array()&&ts->count==ts->items.size()&&ts->count<=4096,"invalid trunk directory");
+             for(const auto& t:ts->items){
+@@ -128,12 +130,48 @@
+                 require(r.off<=sec.byte_length&&r.bytes<=sec.byte_length-r.off,"source outside Section 1");
+                 require(raw_.emplace(str(t,"name"),r).second,"duplicate source tensor");
+             }
++            if(mtp){
++                const auto span=pack.range("mtp/dense");
++                require(!span.empty(),"MTP logical dense section missing");
++                spans_.push_back({span.offset,span.bytes});
++                std::vector<uint8_t> ix;
++                if(!core::read_range(pack.range("mtp/dense.index"),ix,err))return false;
++                std::istringstream lines(std::string(ix.begin(),ix.end()));std::string line;
++                std::map<std::string,bool> names;
++                while(std::getline(lines,line)){
++                    if(line.empty())continue;
++                    Row r;std::string type;uint64_t off,n;
++                    std::istringstream in(line);
++                    require(bool(in>>r.name>>type>>r.rows>>r.cols>>off>>n),"bad MTP dense index");
++                    require(names.emplace(r.name,true).second,"duplicate MTP dense tensor");
++                    const bool top=r.name.rfind("fc_",0)==0||r.name.rfind("pre_fc_",0)==0||
++                        r.name.rfind("hyper_connection_mixer.",0)==0;
++                    r.raw=raw_.at(std::string(top?"mtp.":"mtp.layers.0.")+r.name);
++                    require(r.cols>0&&r.cols<=8192&&r.rows>0&&r.rows<=8192&&
++                        mul(r.cols,r.rows)==r.raw.elements,"MTP source geometry");
++                    require(r.raw.fmt=="F32"||r.raw.fmt=="BF16"||r.raw.fmt=="F16","MTP dense codec");
++                    r.src_rows=r.rows;r.src_stride=mul(r.cols,r.raw.fmt=="F32"?4:2);
++                    require(mul(r.src_rows,r.src_stride)==r.raw.bytes,"MTP raw bytes");
++                    r.rm=r.cm="identity";r.op=type=="f32"?"plus1":"identity";
++                    r.ggtype=type=="f32"?0:type=="bf16"?30:type=="q8_0"?8:-1;r.kind=-1;
++                    require(r.ggtype>=0&&(r.ggtype!=8||r.cols%32==0),"MTP output codec");
++                    r.stride=r.ggtype==8?mul(r.cols/32,34):mul(r.cols,r.ggtype==30?2:4);
++                    require(mul(r.rows,r.stride)==n&&off<=span.bytes&&n<=span.bytes-off,"MTP destination geometry");
++                    r.begin=span.offset+off;r.bytes=n;
++                    require(rows_.emplace(r.begin,r).second,"duplicate MTP span");
++                }
++                require(rows_.size()==29&&raw_.size()==29,"MTP tensor count");
++                uint64_t end=0;
++                for(auto& [off,r]:rows_){require(off>=end&&r.bytes<=UINT64_MAX-off,"MTP destination overlap");end=off+r.bytes;}
++                return true;
++            }
+             auto e=raw_.at("sq.e8p_tables");require(e.bytes==2048&&e.fmt=="U8","E8P table invalid");
+             require(raw_read(base_+e.off,e8p_,sizeof e8p_),"E8P read failed");
+             const auto* maps=pack.meta().get("native_dense_map");require(maps&&maps->is_object(),"native dense map missing");
+             const auto* tensors=pack.meta().get("tensors");require(tensors&&tensors->is_object()&&maps->members.size()==tensors->members.size(),"native dense map coverage");
+             auto gg=pack.range("gguf"),dense=pack.range("dense");
+             require(!gg.empty()&&!dense.empty(),"dense ranges missing");
++            spans_.push_back({gg.offset,gg.bytes});spans_.push_back({dense.offset,dense.bytes});
+             std::vector<uint8_t> ix;if(!core::read_range(pack.range("dense.index"),ix,err))return false;
+             struct Idx{int kind;uint64_t off,bytes,cols,rows;};
+             std::map<std::string,Idx> index;
+@@ -188,13 +226,8 @@
+             return true;
+         }catch(const std::exception& e){err=std::string("native dense: ")+e.what();return false;}
+     }
+-    bool read(uint64_t off,void* ptr,size_t n){
++    bool read_tensor(const Row& r,uint64_t rel,uint8_t* dst,size_t n){
+         try{
+-            auto* dst=static_cast<uint8_t*>(ptr);
+-            auto it=rows_.upper_bound(off);
+-            if(it==rows_.begin())return false;
+-            --it;const Row& r=it->second;
+-            uint64_t rel=off-r.begin;
+             if(rel>r.bytes||n>r.bytes-rel)return false;
+             std::vector<float> f;std::vector<uint8_t> out,raw;
+             while(n){
+@@ -215,13 +248,44 @@
+             return true;
+         }catch(...){return false;}
+     }
++    bool read(uint64_t off,void* ptr,size_t n){
++        try{
++            const core::VirtualReads::Span* span=nullptr;
++            for(const auto& x:spans_)if(off>=x.begin&&off-x.begin<=x.bytes&&n<=x.bytes-(off-x.begin)){
++                span=&x;break;
++            }
++            if(!span)return false;
++            auto* dst=static_cast<uint8_t*>(ptr);
++            while(n){
++                auto next=rows_.upper_bound(off);
++                if(next!=rows_.begin()){
++                    auto it=std::prev(next);const auto& r=it->second;
++                    if(off-r.begin<r.bytes){
++                        size_t take=size_t((std::min<uint64_t>)(n,r.bytes-(off-r.begin)));
++                        if(!read_tensor(r,off-r.begin,dst,take))return false;
++                        off+=take;dst+=take;n-=take;continue;
++                    }
++                }
++                // Alignment padding only, inside an explicitly registered
++                // section. MTP queues one read across its complete arena.
++                uint64_t end=span->begin+span->bytes;
++                if(next!=rows_.end())end=(std::min)(end,next->first);
++                if(end<=off)return false;
++                size_t take=size_t((std::min<uint64_t>)(n,end-off));
++                std::memset(dst,0,take);off+=take;dst+=take;n-=take;
++            }
++            return true;
++        }catch(...){return false;}
++    }
+ };
+ }
+ bool register_q4s_dense_source(const core::ModelFile& pack,const core::FileRange& source,std::string& err){
+     auto d=std::make_shared<Dense>();
+     if(!d->open(pack,source,err))return false;
+     auto v=std::make_shared<core::VirtualReads>();
+-    for(auto name:{"dense","gguf"}){auto r=pack.range(name);v->spans.push_back({r.offset,r.bytes});}
++    if(pack.meta().get("native_mtp_dense")){
++        auto r=pack.range("mtp/dense");v->spans.push_back({r.offset,r.bytes});
++    }else for(auto name:{"dense","gguf"}){auto r=pack.range(name);v->spans.push_back({r.offset,r.bytes});}
+     v->read=[d](uint64_t off,void* dst,size_t n){return d->read(off,dst,n);};
+     core::virtual_read_registry()[pack.path()]=std::move(v);
+     return true;
+@@ -229,19 +293,26 @@
+ bool build_q4s_hc8(const core::ModelFile& pack,std::map<std::string,core::Hc8Copy>& out,std::string& err){
+     try{
+         std::vector<uint8_t> ix;
+-        if(!core::read_range(pack.range("dense.index"),ix,err))return false;
++        const bool mtp=pack.meta().get("native_mtp_dense")!=nullptr;
++        if(!core::read_range(pack.range(mtp?"mtp/dense.index":"dense.index"),ix,err))return false;
+         std::istringstream lines(std::string(ix.begin(),ix.end()));std::string line;
+         std::map<std::string,core::Hc8Copy> copies;
+-        const auto dense=pack.range("dense");
++        const auto dense=pack.range(mtp?"mtp/dense":"dense");
+         while(std::getline(lines,line)){
+             if(line.empty()||line[0]=='#')continue;
+             std::istringstream in(line);std::string name;int file,kind;uint64_t off,n,dst,db,k,r;
+-            require(bool(in>>name>>file>>kind>>off>>n>>dst>>db>>k>>r),"HC8 index");
++            if(mtp){
++                std::string type;require(bool(in>>name>>type>>r>>k>>off>>n),"MTP HC8 index");
++                file=0;kind=type=="bf16"?4:0;
++            }else require(bool(in>>name>>file>>kind>>off>>n>>dst>>db>>k>>r),"HC8 index");
+             const bool hc=(name.rfind("blk.",0)==0&&
+                 (name.find(".hc_attn_")!=std::string::npos||name.find(".hc_ffn_")!=std::string::npos)&&
+                 (name.ends_with("_down.weight")||name.ends_with("_up.weight")||name.ends_with("_inject.weight")))||
+                 name=="output_hc_down.weight"||name=="output_hc_up.weight";
+-            if(!hc)continue;
++            if(mtp){
++                if(kind!=4||name.find("hyper_connection")==std::string::npos)continue;
++                name="mtp."+name;
++            }else if(!hc)continue;
+             require(file==0&&kind==4&&r>0&&r<=8192&&k>0&&k<=8192&&k%32==0&&
+                 n==mul(mul(r,k),2)&&off<=dense.bytes&&n<=dense.bytes-off,"HC8 source layout "+name);
+             core::Hc8Copy c;c.rows=(uint32_t)r;c.cols=(uint32_t)k;c.srow=(uint32_t)((k/32+7)&~7ull);
+@@ -249,7 +320,7 @@
+             c.data.assign(size_t(codes+scales),0);
+             std::vector<uint8_t> raw(size_t(k)*2*64);
+             for(uint64_t row=0;row<r;row+=64){
+-                uint64_t count=(std::min)(64ull,r-row);
++                uint64_t count=(std::min<uint64_t>)(64,r-row);
+                 if(!core::read_range_at(dense,off+row*k*2,raw.data(),count*k*2,err))return false;
+                 for(uint64_t i=0;i<count;++i)for(uint64_t j=0;j<k;j+=32){
+                     float x[32],amax=0;
+@@ -268,7 +339,7 @@
+             }
+             require(copies.emplace(name,std::move(c)).second,"duplicate HC8 tensor");
+         }
+-        require(copies.size()==242,"Compact HC8 matrix count");
++        require(copies.size()==(mtp?8u:242u),"native HC8 matrix count");
+         out=std::move(copies);return true;
+     }catch(const std::exception& e){err=std::string("native HC8: ")+e.what();return false;}
+ }
+--- a/src/core/model_file.cpp
++++ b/src/core/model_file.cpp
+@@ -371,13 +371,13 @@
+ FileRange ModelFile::range(const std::string& name) const {
+     // Metadata-only Compact companion: logical ranges are never mapped or
+     // read as physical file contents. The native source must register first.
+-    if(meta_loaded_ && (name=="dense"||name=="gguf")) {
++    if(meta_loaded_ && (name=="dense"||name=="gguf"||name=="mtp/dense")) {
+         const auto* rec=meta_.get("native_dense_sections");
+         if(rec) {
+             const auto* span=rec->get(name);
+             const auto* off=span?span->get("offset"):nullptr;
+             const auto* n=span?span->get("bytes"):nullptr;
+-            if(!meta_.get("native_dense_map")||find(name)||!off||!n||
++            if(!(name=="mtp/dense"?meta_.get("native_mtp_dense"):meta_.get("native_dense_map"))||find(name)||!off||!n||
+                off->type!=Json::Type::Int||off->neg||n->type!=Json::Type::Int||n->neg||
+                off->u64()<(1ull<<40)||off->u64()>(2ull<<40)||off->u64()<file_bytes_||
+                !n->u64()||n->u64()>(16ull<<30))return {};
+--- a/src/models/qwen4exp/load/engine_run.cpp
++++ b/src/models/qwen4exp/load/engine_run.cpp
+@@ -134,6 +134,13 @@
+             basalt::core::model_sources(mtp_sidecar, ms);
+             if (!external_strata(mtp_sidecar,"native_strata_mtp",ms.mtp_experts))
+                 return fatal_start_error(merr);
++#if BASALT_CUDA_CC == 86
++            if(mtp_sidecar.meta().get("native_mtp_dense")){
++                if(!basalt::compat::register_q4s_dense_source(mtp_sidecar,ms.mtp_experts,merr))
++                    return fatal_start_error(merr);
++                basalt::log::info("basalt mtp","native Strata: direct dense decoder registered");
++            }
++#endif
+             if (ms.mtp_dense.empty() || ms.mtp_dense_index.empty() || ms.mtp_experts.empty() || ms.mtp_experts_layout.empty())
+                 return fatal_start_error("external MTP: missing dense, index, expert or layout section");
+             srcs.mtp_dense = ms.mtp_dense;
+@@ -244,8 +251,14 @@
+             if(!hc_ok)return fatal_start_error(o.model+": "+merr);
+             if (!mtp_sidecar.path().empty()) {
+                 std::map<std::string, basalt::core::Hc8Copy> mt;
+-                if (!basalt::core::hc8_read(mtp_sidecar.range("hc8"), mt, merr))
+-                    return fatal_start_error("external MTP hc8: " + merr);
++                bool mt_ok=false;
++#if BASALT_CUDA_CC == 86
++                if(mtp_sidecar.meta().get("native_mtp_dense"))
++                    mt_ok=basalt::compat::build_q4s_hc8(mtp_sidecar,mt,merr);
++                else
++#endif
++                    mt_ok=basalt::core::hc8_read(mtp_sidecar.range("hc8"), mt, merr);
++                if(!mt_ok)return fatal_start_error("external MTP hc8: "+merr);
+                 for (auto& [name, copy] : mt) {
+                     if (name.rfind("mtp.", 0) != 0) return fatal_start_error("external MTP: invalid HC8 name " + name);
+                     table.insert_or_assign(name, std::move(copy));

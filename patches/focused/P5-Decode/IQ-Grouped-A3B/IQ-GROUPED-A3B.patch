@@ -1,0 +1,164 @@
+--- a/src/kernels/cuda/gu2.cuh
++++ b/src/kernels/cuda/gu2.cuh
+@@ -328,7 +328,7 @@
+     float sA[NC], sB[NC];
+ #pragma unroll
+     for (int c = 0; c < NC; ++c) sA[c] = sB[c] = 0.0f;
+-    static_assert(KC == 80 || KC == 160, "a row is 2560 or 5120 values");
++    static_assert(KC == 64 || KC == 80 || KC == 160, "a row is 2048, 2560 or 5120 values");
+ #pragma unroll
+     for (int it = 0; it < KC / 32; ++it) {
+         const int k = lane + 32 * it;
+@@ -395,7 +395,7 @@
+             e += 3;
+         } else {
+             // 5120-value rows three entries at a time: the decode then fits kGu2MinBlocks' registers
+-            constexpr int kNC = KC == 160 ? 3 : 6;
++            constexpr int kNC = (KC == 160 || KC == 64) ? 3 : 6;
+             const int m = min(n, kNC);
+             rows2<TY, kNC, KC>(wr, rb, r, e, m, ent_tok, xq, dst, n_ff, grid, lane);
+             e += m;
+--- a/src/kernels/cuda/iq_kernels.cu
++++ b/src/kernels/cuda/iq_kernels.cu
+@@ -3286,6 +3286,20 @@
+             return;
+         }
+     }
++#if BASALT_CUDA_CC == 86
++    // A3B: two 2048-value gate/up rows per warp, two full 32-call
++    // passes instead of the 80/160-call Flash shapes. Opt-in and same-type only.
++    if constexpr (kGu2<TG>) {
++        static_assert(Fmt<TG>::qk==256 && Fmt<TG>::ipb==8);
++        if(allow_mma && g_gu2 && !g_old_kernels && L.n_ff==512 &&
++           L.up_type==TG && gu2_usable(L,64) &&
++           basalt::core::exp_flag("sm86_iq_gu2",0)==1) {
++            const dim3 g2((unsigned)((2*L.n_ff+GU2_ROWS-1)/GU2_ROWS),grid.y);
++            native_gu2_kernel<TG,TG,64><<<g2,256,0,s>>>(grp_ptr,grp_start,n_groups,ent_tok,X,L,gate,up);
++            return;
++        }
++    }
++#endif
+     if constexpr (kGu2Q2<TG>) {
+         if (allow_mma && g_gu2 && !g_old_kernels && (gu2_usable(L) || gu2_usable(L, 160))) {
+             const dim3 g2((unsigned) ((2 * L.n_ff + GU2_ROWS - 1) / GU2_ROWS), grid.y);
+@@ -3353,6 +3367,21 @@
+ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
+                  float* out, bool dep = false) {
++#if BASALT_CUDA_CC == 86
++    // A3B IQ down: 512 values == 16 calls. Four rows per warp;
++    // row_dot_sub8 reproduces the original xor-16/xor-8 additions
++    // locally before the final three shuffles. The other 16 terms are zero.
++    if constexpr (TD==16 || TD==17 || TD==18 || TD==21 || TD==22) {
++        static_assert(Fmt<TD>::qk==256 && Fmt<TD>::ipb==8 && kSplit<TD>);
++        if(!g_grouped_v1 && !g_old_kernels && L.n_embd==2048 && L.n_ff==512 &&
++           basalt::core::exp_flag("sm86_iq_down8",0)==1) {
++            const dim3 g8((unsigned)(L.n_embd/kDownSub8Rows),grid.y);
++            // SM86 uses ordinary ordered launches, no PDL or extra prefetch.
++            native_down_sub8_kernel<TD,false,16><<<g8,256,0,s>>>(grp_ptr,grp_start,n_groups,ent_dst,hq,L,out);
++            return;
++        }
++    }
++#endif
+     if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+     else if (g_old_kernels) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+     else if (!g_grouped_v1 && down_sub8<TD>(L)) {
+--- a/tests/models/qwen4exp/kernels/native_grouped_parity.cpp
++++ b/tests/models/qwen4exp/kernels/native_grouped_parity.cpp
+@@ -741,6 +741,96 @@
+ constexpr int kGlueBenchRows = 12;   // the window rows the glue bench times (1 .. this)
+ 
+ int main(int argc, char** argv) {
++
++    if(argc==2 && std::string(argv[1])=="--sm86-a3b-iq") {
++        setvbuf(stdout,nullptr,_IONBF,0);
++        cudaStream_t st=nullptr;
++        ck(cudaStreamCreateWithFlags(&st,cudaStreamNonBlocking),"IQ A3B stream");
++        std::mt19937 rng(316);
++        const int pairs[][2]={{16,17},{16,21},{16,22},{17,17},{17,18},{17,21},{17,22},{18,18},{18,21},{19,16},{19,22},{21,17},{21,18},{21,21},{21,22},{22,18},{22,21},{22,22},{29,16},{29,17},{29,22}};
++        auto flags=[](int mode) {
++            auto& e=basalt::core::diagnostics().exp;
++            e["sm86_iq_gu2"]=(mode&1)?1.0:0.0;
++            e["sm86_iq_down8"]=(mode&2)?1.0:0.0;
++            k::native_grouped_set_v1(false);
++            k::native_grouped_set_gu2(2);
++        };
++        int cases=0;
++        for(const auto& pair:pairs) {
++            int pair_cases=0;
++            for(int T : {1,3,6,8}) {
++                Setup S(pair[0],pair[1],2048,512,T,8,8,rng,st);
++                // Setup's synchronous uploads are on the default stream; explicitly
++                // finish them before using our non-blocking test stream.
++                ck(cudaDeviceSynchronize(),"setup ready");
++                const std::vector<std::vector<int>> plans={
++                    {},{T},std::vector<int>(8,T),std::vector<int>(8*T,1)
++                };
++                for(size_t p=0;p<plans.size();++p) {
++                    const int ng=S.plan_sizes(plans[p],0,rng);
++                    ck(cudaDeviceSynchronize(),"plan ready");
++                    const int entries=std::accumulate(plans[p].begin(),plans[p].end(),0);
++                    const int64_t gy=p%2?2:24; // stride and production-like grid
++                    auto reset=[&] {
++                        ck(cudaMemsetAsync(S.out,0xff,S.out_floats*4,st),"output poison");
++                        ck(cudaMemsetAsync(S.scr,0xa5,S.scr_bytes,st),"scratch poison");
++                    };
++                    auto read=[&] {
++                        ck(cudaStreamSynchronize(st),"IQ result ready");
++                        std::vector<uint32_t> v(S.out_floats);
++                        ck(cudaMemcpy(v.data(),S.out,v.size()*4,cudaMemcpyDeviceToHost),"download output");
++                        return v;
++                    };
++                    auto call=[&] {
++                        k::native_expert_grouped(S.L,S.ptr,S.start,S.n,S.dst,S.tok,S.cap,S.cap,S.xq,S.scr,S.out,st,gy);
++                    };
++                    flags(0);reset();call();const auto ref=read();
++                    // Every output row is either wholly finite or still poisoned.
++                    int written=0;
++                    for(uint32_t bits:ref) {
++                        if(bits==0xffffffffu) continue;
++                        float x;std::memcpy(&x,&bits,4);
++                        if(!std::isfinite(x)) {std::printf("IQ reference nonfinite\n");return 1;}
++                        ++written;
++                    }
++                    if(written!=entries*2048) {std::printf("IQ reference coverage %d != %d\n",written,entries*2048);return 1;}
++                    for(int mode=1;mode<=3;++mode) {
++                        flags(mode);reset();call();auto got=read();
++                        auto same=[&](const std::vector<uint32_t>& v,const char* path) {
++                            if(v==ref)return true;
++                            size_t diff=0;for(size_t i=0;i<v.size();++i)diff+=v[i]!=ref[i];
++                            std::printf("IQ DIFF %s/%s T=%d plan=%zu mode=%d %s %zu/%zu\n",
++                                        name_of(pair[0]),name_of(pair[1]),T,p,mode,path,diff,v.size());
++                            return false;
++                        };
++                        if(!same(got,"direct"))return 1;
++                        // Replay only the combined optimization. Each individual change
++                        // has already been compared in the direct calls above.
++                        if(mode==3) {
++                            cudaGraph_t graph=nullptr;cudaGraphExec_t exec=nullptr;
++                            ck(cudaStreamBeginCapture(st,cudaStreamCaptureModeThreadLocal),"IQ capture");
++                            call();
++                            ck(cudaStreamEndCapture(st,&graph),"IQ capture end");
++                            ck(cudaGraphInstantiateWithFlags(&exec,graph,0),"IQ instantiate");
++                            for(int rep=0;rep<2;++rep) {
++                                reset();ck(cudaGraphLaunch(exec,st),"IQ replay");
++                                if(!same(read(),"graph"))return 1;
++                            }
++                            ck(cudaGraphExecDestroy(exec),"IQ graph exec destroy");
++                            ck(cudaGraphDestroy(graph),"IQ graph destroy");
++                        }
++                        ++pair_cases;++cases;
++                    }
++                }
++            }
++            std::printf("IQ A3B BITWISE %s/%s: %d/48 direct cases; combined graph replays passed\n",
++                        name_of(pair[0]),name_of(pair[1]),pair_cases);
++        }
++        flags(0);cudaStreamDestroy(st);
++        std::printf("IQ A3B CASES %d/%zu\n",cases,sizeof(pairs)/sizeof(pairs[0])*48);
++        return cases==(int)(sizeof(pairs)/sizeof(pairs[0])*48)?0:1;
++    }
++
+     if (argc == 2 && std::string(argv[1]) == "--iq4nl") {
+         cudaStream_t stream;
+         ck(cudaStreamCreate(&stream), "stream");

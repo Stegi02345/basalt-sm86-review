@@ -1,0 +1,929 @@
+--- a/include/basalt/models/qwen4exp/kernels/dec_moe.hpp
++++ b/include/basalt/models/qwen4exp/kernels/dec_moe.hpp
+@@ -93,6 +93,10 @@
+     /// for the layer's next window
+     unsigned int* pub_ctr = nullptr;
+     unsigned int pub_target = 0;
++    // SM86 native IQ: optional size-ordered group queue, and previous
++    // window's resident expert IDs (never retain mutable slot addresses).
++    bool mono_small_first = false;
++    int32_t* mono_last32 = nullptr;
+ };
+ /// Blocks dec_moe_route launches for `n_tok` rows (the arrival counter advances by this much).
+ int dec_moe_route_blocks(int n_tok, int n_embd);
+--- a/src/kernels/cuda/iq_kernels.cu
++++ b/src/kernels/cuda/iq_kernels.cu
+@@ -3273,11 +3273,25 @@
+ }
+ 
+ #include "gu2.cuh"
++#include "iq_swapab_sm86.cuh"
+ 
+ template<int TG>
+ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
+                float* gate, float* up, bool allow_mma, bool rows2 = false) {
++#if BASALT_CUDA_CC == 86
++    if constexpr (TG==16||TG==17||TG==18||TG==19||TG==21||TG==22||TG==29) {
++        if(allow_mma && !g_old_kernels && L.n_embd==2048 && L.n_ff==512 &&
++           L.up_type==TG && basalt::core::exp_flag("sm86_monomoe_gu",0)==1) {
++            const int mn=(int)basalt::core::exp_flag("sm86_monomoe_min_entries",4);
++            const int pf=basalt::core::exp_flag("sm86_monomoe_l2",0)==1;
++            native_iq_swapab_sm86<TG,64><<<dim3(64,grid.y),256,0,s>>>(
++                grp_ptr,grp_start,n_groups,ent_tok,nullptr,X,L,gate,up,nullptr,
++                std::max(1,std::min(8,mn)),pf);
++            return;
++        }
++    }
++#endif
+     if constexpr (TG == 18) {
+         if (allow_mma && (g_gu_mma == 1 || (g_gu_mma == 2 && t_gu_mma_hint)) && !g_old_kernels && gu_mma_usable(L)) {
+             const dim3 gm((unsigned) (2 * L.n_ff / kGmRows), grid.y);
+@@ -3368,6 +3382,17 @@
+                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
+                  float* out, bool dep = false) {
+ #if BASALT_CUDA_CC == 86
++    if constexpr(TD==16||TD==17||TD==18||TD==21||TD==22) {
++        if(!g_grouped_v1 && !g_old_kernels && L.n_embd==2048 && L.n_ff==512 &&
++           basalt::core::exp_flag("sm86_monomoe_down",0)==1) {
++            const int mn=(int)basalt::core::exp_flag("sm86_monomoe_min_entries",4);
++            const int pf=basalt::core::exp_flag("sm86_monomoe_l2",0)==1;
++            native_iq_swapab_sm86<TD,16><<<dim3(128,grid.y),256,0,s>>>(
++                grp_ptr,grp_start,n_groups,nullptr,ent_dst,hq,L,nullptr,nullptr,out,
++                std::max(1,std::min(8,mn)),pf);
++            return;
++        }
++    }
+     // A3B IQ down: 512 values == 16 calls. Four rows per warp;
+     // row_dot_sub8 reproduces the original xor-16/xor-8 additions
+     // locally before the final three shuffles. The other 16 terms are zero.
+--- /dev/null
++++ b/src/kernels/cuda/iq_swapab_sm86.cuh
+@@ -0,0 +1,156 @@
++// Native IQ weight-major SwapAB for A3B, inspired by Strata 78c384e0a.
++// Included inside iq_kernels.cu's private namespace after gu2.cuh.
++// All input weights stay in original GGUF layout, including staged blobs.
++#if BASALT_CUDA_CC == 86
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++template<int TY>
++__device__ __forceinline__ float mono_apply(const typename Split<TY>::W& w,
++                                            const int (&si)[4],const block_q8_1& x) {
++    const float d8=__low2float(x.ds);
++    if constexpr(TY==16) {
++        const int sumi=si[0]*w.ls/8;
++        return (w.dw*d8)*sumi;
++    } else if constexpr(TY==18) {
++        const int sumi=(w.ls*si[0]+si[0]/2)/2;
++        return (w.dw*d8)*sumi;
++    } else if constexpr(TY==21) {
++        return (w.dw*d8)*(si[0]*w.ls);
++    } else if constexpr(TY==17 || TY==22) {
++        const int sumi=(si[0]*w.ls0+si[1]*w.ls1+(si[0]+si[1])/2)/4;
++        return (w.dw*d8)*sumi;
++    } else if constexpr(TY==19) {
++        int sumy=0;
++#pragma unroll
++        for(int j=0;j<8;++j) sumy=ggml_cuda_dp4a(get_int_b4(x.qs,j),0x01010101,sumy);
++        const float d1q=w.dw*w.ls;
++        return d1q*d8*((float)si[0]+w.delta*(float)sumy);
++    } else {
++        static_assert(TY==29);
++        float sumf[2]={0.f,0.f};
++#pragma unroll
++        for(int j=0;j<4;++j) {
++            int sumy=ggml_cuda_dp4a(get_int_b4(x.qs,2*j),0x01010101,0);
++            sumy=ggml_cuda_dp4a(get_int_b4(x.qs,2*j+1),0x01010101,sumy);
++            sumf[j/2]+=w.delta[j]*sumy;
++        }
++        const float d=w.dw*d8;
++        return d*((si[0]+si[1]+sumf[0])*w.sc0+(si[2]+si[3]+sumf[1])*w.sc1);
++    }
++}
++#endif
++template<int TY,int KC>
++__global__ void __launch_bounds__(256) native_iq_swapab_sm86(
++    const unsigned long long* __restrict__ grp_ptr,const int32_t* __restrict__ grp_start,
++    const int32_t* __restrict__ n_groups,const int32_t* __restrict__ ent_tok,
++    const int32_t* __restrict__ ent_dst,const block_q8_1* __restrict__ x,
++    NativeExpertLayout L,float* gate,float* up,float* out,int min_entries,int prefetch) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    using S=Split<TY>;using F=Fmt<TY>;using W=typename S::W;
++    constexpr int R=16, NT=8, LANES=KC==64?4:2;
++    constexpr int PARTS=TY==29?4:(TY==17||TY==22)?2:1;
++    static_assert(KC==64||KC==16);
++    const int tid=threadIdx.x,warp=tid/32,lane=tid%32,g=lane/4,t=lane%4;
++    __shared__ W decoded[8][R];
++    __shared__ block_q8_1 sx[NT][KC];
++    __shared__ float part[NT][R][8];
++    const int ng=*n_groups;
++    const int row0=blockIdx.x*R;
++    const bool is_up=KC==64 && row0>=L.n_ff;
++    const int r0=is_up?row0-L.n_ff:row0;
++    const size_t rb=KC==64?L.gu_row:L.d_row;
++    const size_t off=(KC==64?(is_up?L.up_off:0):L.down_off)+(size_t)r0*rb;
++    float* dest=is_up?up:gate;
++    for(int gi=blockIdx.y;gi<ng;gi+=gridDim.y) {
++        const uint8_t* wb=(const uint8_t*)grp_ptr[gi]+off;
++        const int e0=grp_start[gi],e1=grp_start[gi+1];
++        // Optional same-group-stride lookahead; no cross-window stale pointer.
++        if(prefetch && gi+gridDim.y<ng && lane==0) {
++            const uint8_t* next=(const uint8_t*)grp_ptr[gi+gridDim.y]+off;
++            asm volatile("prefetch.global.L2 [%0];"::"l"(next+(size_t)warp*2*rb));
++        }
++        for(int e=e0;e<e1;e+=NT) {
++            const int ne=min(NT,e1-e);
++            if(ne<min_entries) {
++                // Short groups keep the exact dp4a route. Two rows per warp.
++                for(int r=warp;r<R;r+=8) {
++                    const uint8_t* row=wb+(size_t)r*rb;
++                    for(int j=0;j<ne;j+=4) {
++                        const int count=min(4,ne-j);
++                        int offsets[4]={};float sums[4];
++                        for(int c=0;c<count;++c)
++                            offsets[c]=(KC==64?ent_tok[e+j+c]:e+j+c)*KC;
++                        row_dot_multi<TY,4,false,false,KC>(row,x,offsets,count,KC/8,lane,sums);
++                        if(lane==0) for(int c=0;c<count;++c) {
++                            if constexpr(KC==64) dest[(size_t)(e+j+c)*L.n_ff+r0+r]=sums[c];
++                            else out[(size_t)ent_dst[e+j+c]*L.n_embd+r0+r]=sums[c];
++                        }
++                    }
++                }
++                __syncthreads();
++                continue;
++            }
++            // Load quantized activation once per CTA. No requantization.
++            for(int j=tid;j<ne*KC;j+=256) {
++                const int col=j/KC,k=j%KC;
++                const int pos=KC==64?ent_tok[e+col]:e+col;
++                sx[col][k]=x[pos*KC+k];
++            }
++            __syncthreads();
++            float acc[4][4]={};
++            for(int k=warp;k<KC;k+=8) {
++                const int kbx=k/8,iqs=F::step*(k%8);
++                // One decode per weight row and 32-value subblock.
++                if(lane<R) decoded[warp][lane]=S::load(wb+(size_t)lane*rb,kbx,iqs);
++                __syncwarp();
++                const W& w0=decoded[warp][g];
++                const W& w1=decoded[warp][g+8];
++                const uint32_t a[4]={(uint32_t)w0.g[t],(uint32_t)w1.g[t],
++                                     (uint32_t)w0.g[t+4],(uint32_t)w1.g[t+4]};
++                const uint32_t b0=g<ne?(uint32_t)get_int_b4(sx[g][k].qs,t):0;
++                const uint32_t b1=g<ne?(uint32_t)get_int_b4(sx[g][k].qs,t+4):0;
++                int dots[PARTS][4];
++#pragma unroll
++                for(int p=0;p<PARTS;++p) {
++                    if constexpr(PARTS==1) gm_mma(dots[p],a,b0,b1);
++                    else if constexpr(PARTS==2) gm_mma(dots[p],a,p==0?b0:0,p==1?b1:0);
++                    else gm_mma(dots[p],a,p==t/2?b0:0,p==2+t/2?b1:0);
++                }
++                const int slot=(k%32)/8;
++#pragma unroll
++                for(int q=0;q<4;++q) {
++                    const int col=2*t+(q&1);
++                    if(col<ne) {
++                        int si[4]={};
++#pragma unroll
++                        for(int p=0;p<PARTS;++p) si[p]=dots[p][q];
++                        acc[slot][q]+=mono_apply<TY>(q<2?w0:w1,si,sx[col][k]);
++                    }
++                }
++                __syncwarp();
++            }
++#pragma unroll
++            for(int q=0;q<4;++q) {
++                const int col=2*t+(q&1),row=g+8*(q>>1);
++                // Original warp xor-16, xor-8; down has 16 calls and
++                // the other 16 lanes are zero, as in row_dot_multi.
++                const float lo=acc[0][q]+acc[2][q];
++                const float hi=acc[1][q]+acc[3][q];
++                part[col][row][warp]=lo+hi;
++            }
++            __syncthreads();
++            if(tid<ne*R) {
++                const int col=tid/R,row=tid%R;
++                const float* p=part[col][row];
++                const float a0=p[0]+p[4],a1=p[1]+p[5],a2=p[2]+p[6],a3=p[3]+p[7];
++                const float sum=(a0+a2)+(a1+a3);
++                if constexpr(KC==64) dest[(size_t)(e+col)*L.n_ff+r0+row]=sum;
++                else out[(size_t)ent_dst[e+col]*L.n_embd+r0+row]=sum;
++            }
++            __syncthreads();
++        }
++    }
++#elif defined(__CUDA_ARCH__)
++    __trap();
++#endif
++}
++#endif
+--- a/src/kernels/cuda/native_mmvq.cu
++++ b/src/kernels/cuda/native_mmvq.cu
+@@ -1057,24 +1057,26 @@
+     int row0[3], n_out[3];    // its first row in the matrix and its rows
+     const Q81Block* x[3];
+     float* y[3];
++    const void* separate_w[3]; // optional independent matrix bases
+ };
+ struct SegPick {
+     int bx, row0, n_out;
+     const Q81Block* x;
+     float* y;
++    const void* separate_w;
+ };
+ __device__ __forceinline__ SegPick seg_pick(const SegArgs& a, int b) {
+     const int i = b < a.end[0] ? 0 : b < a.end[1] ? 1 : 2;
+     return {b - (i == 0 ? 0 : i == 1 ? a.end[0] : a.end[1]), i == 0 ? a.row0[0] : i == 1 ? a.row0[1] : a.row0[2],
+             i == 0 ? a.n_out[0] : i == 1 ? a.n_out[1] : a.n_out[2], i == 0 ? a.x[0] : i == 1 ? a.x[1] : a.x[2],
+-            i == 0 ? a.y[0] : i == 1 ? a.y[1] : a.y[2]};
++            i == 0 ? a.y[0] : i == 1 ? a.y[1] : a.y[2], a.separate_w[i]};
+ }
+ 
+ template<int NCOLS>
+ __launch_bounds__(WARPS * WARP, NCOLS > 1 ? 8 : 1)
+ __global__ void native_small_q80_seg_kernel(const Q80Block* __restrict__ w, SegArgs a, int n_in) {
+     const SegPick p = seg_pick(a, int(blockIdx.x));
+-    small_q80_body<false, false, NCOLS>(w + std::size_t(p.row0) * (n_in / 32), p.x, p.y, n_in, p.n_out, p.bx);
++    small_q80_body<false, false, NCOLS>(p.separate_w ? static_cast<const Q80Block*>(p.separate_w) : w + std::size_t(p.row0) * (n_in / 32), p.x, p.y, n_in, p.n_out, p.bx);
+ }
+ 
+ // n_heads block-diagonal products in one launch: head h multiplies its own n_out rows by its own activation row.
+@@ -1380,7 +1382,7 @@
+ __launch_bounds__(WARPS * WARP, 4)   // native_mmvq_multi_kernel's bound at one row a block
+ __global__ void native_mmvq_multi_seg_kernel(const typename F::Block* __restrict__ w, SegArgs a, int n_in) {
+     const SegPick p = seg_pick(a, int(blockIdx.x));
+-    mmvq_multi_body<F, NCOLS, WARPS, 1>(w + std::size_t(p.row0) * (n_in / F::DIV), p.x, p.y, n_in, p.n_out, p.bx);
++    mmvq_multi_body<F, NCOLS, WARPS, 1>(p.separate_w ? static_cast<const typename F::Block*>(p.separate_w) : w + std::size_t(p.row0) * (n_in / F::DIV), p.x, p.y, n_in, p.n_out, p.bx);
+ }
+ 
+ // ---------------------------------------------------------------- Q6_K columns on short rows (exact layout)
+@@ -2016,7 +2018,7 @@
+ __global__ void __launch_bounds__(256) native_q80_mma_seg_kernel(const Q80Block* __restrict__ w, SegArgs a, int n_in,
+                                                                  int ncols) {
+     const SegPick p = seg_pick(a, int(blockIdx.x));
+-    q80_mma_body(w + std::size_t(p.row0) * (n_in / 32), p.x, p.y, n_in, p.n_out, ncols, p.bx);
++    q80_mma_body(p.separate_w ? static_cast<const Q80Block*>(p.separate_w) : w + std::size_t(p.row0) * (n_in / 32), p.x, p.y, n_in, p.n_out, ncols, p.bx);
+ }
+ 
+ bool launch_q80_mma(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
+@@ -2508,6 +2510,71 @@
+     launch_check();
+ }
+ 
++
++void sm86_shared_q80_pair(const void* wg,const void* wu,const void* x,float* yg,float* yu,int ncols,void* stream) {
++    constexpr int n_in=2048;
++    const void* weights=wg;
++    Q80Segments seg{};
++    seg.n=2;seg.n_out[0]=seg.n_out[1]=512;
++    seg.x[0]=seg.x[1]=x;seg.y[0]=yg;seg.y[1]=yu;
++    const void* ws[2]={wg,wu};
++    validate_pointer(wu);
++    if (seg.n < 1 || seg.n > 3) throw std::invalid_argument("native_q8_0_mmvq_segments takes 1 to 3 segments");
++    validate_shape(n_in, ncols, 32);
++    validate_pointer(weights);
++    validate_stream(stream);
++    const auto* w = static_cast<const Q80Block*>(weights);
++    const auto s = static_cast<cudaStream_t>(stream);
++    const std::size_t row_bytes = std::size_t(n_in / 32) * sizeof(Q80Block);
++    const auto separate = [&] {
++        for (int i = 0; i < seg.n; ++i)
++            native_q8_0_mmvq(ws[i], seg.x[i], seg.y[i], n_in,
++                             seg.n_out[i], ncols, stream);
++    };
++    // the kernel each segment's own call takes (small_mmvq / launch_multi_n): one launch only where they all take the
++    // one-row layout of the same kernel
++    constexpr int BPI = 2 * WARPS * WARP / 8;
++    bool mma = false;
++    for (int i = 0; i < seg.n; ++i) {
++        validate_pointer(seg.x[i]);
++        validate_pointer(seg.y[i]);
++        if (seg.n_out[i] <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
++        const bool m = ncols >= 4 && mmvq_mma_sms() != 0 && ncols >= (seg.n_out[i] >= 65536 ? 4 : 7);
++        if (i == 0) mma = m;
++        else if (m != mma) return separate();
++    }
++    if (n_in / 32 < BPI || (ncols > 1 && !g_multi_exact)) return separate();
++    const int rows_a_block = mma ? 16 : 1;
++    SegArgs a{};
++    int end = 0;
++    for (int i = 0; i < 3; ++i) {
++        const int k = i < seg.n ? i : seg.n - 1;   // past the last segment: an empty copy of it
++        if (i < seg.n) end += (seg.n_out[i] + rows_a_block - 1) / rows_a_block;
++        a.end[i] = end;
++        a.row0[i] = 0; a.separate_w[i]=ws[k];
++        a.n_out[i] = seg.n_out[k];
++        a.x[i] = static_cast<const Q81Block*>(seg.x[k]);
++        a.y[i] = seg.y[k];
++    }
++    const dim3 grid{unsigned(end)}, threads(WARP, WARPS);
++    using F = SmallTraits<Q80Block, 8>;
++    if (mma) {
++        launch_pdl(native_q80_mma_seg_kernel, grid, dim3(256), 0, s, w, a, n_in, ncols);
++    } else {
++        switch (ncols) {
++        case 1: launch_pdl(native_small_q80_seg_kernel<1>, grid, threads, 0, s, w, a, n_in); break;
++        case 2: launch_pdl(native_small_q80_seg_kernel<2>, grid, threads, 0, s, w, a, n_in); break;
++        case 3: launch_pdl(native_small_q80_seg_kernel<3>, grid, threads, 0, s, w, a, n_in); break;
++        case 4: launch_pdl(native_mmvq_multi_seg_kernel<F, 4>, grid, threads, 0, s, w, a, n_in); break;
++        case 5: launch_pdl(native_mmvq_multi_seg_kernel<F, 5>, grid, threads, 0, s, w, a, n_in); break;
++        case 6: launch_pdl(native_mmvq_multi_seg_kernel<F, 6>, grid, threads, 0, s, w, a, n_in); break;
++        case 7: launch_pdl(native_mmvq_multi_seg_kernel<F, 7>, grid, threads, 0, s, w, a, n_in); break;
++        default: launch_pdl(native_mmvq_multi_seg_kernel<F, 8>, grid, threads, 0, s, w, a, n_in); break;
++        }
++    }
++    launch_check();
++}
++
+ // ============================ Q8_0 in planes (aligned codes [rows][n_in], fp16 scales [rows][n_in/32]) ============================
+ 
+ namespace {
+--- a/src/models/qwen4exp/decode/verify/expert_plan.hpp
++++ b/src/models/qwen4exp/decode/verify/expert_plan.hpp
+@@ -28,6 +28,7 @@
+     cudaStream_t stage_cs = nullptr;
+     cudaEvent_t stage_fork = nullptr, stage_join = nullptr, more_join = nullptr;
+     bool stage_uploaded = false;
++    int32_t* mono_last32 = nullptr; // per layer, previous resident expert IDs
+     int vram = -1;   // the VRAM share's kernels (dec_moe_vram's kind; -1 grouped)
+     void* vscr = nullptr;                    ///< its gate/up rows
+     void* xq_pub = nullptr;   // the side stream's q8_1 rows for the ring
+--- a/src/models/qwen4exp/decode/verify/expert_resources.cpp
++++ b/src/models/qwen4exp/decode/verify/expert_resources.cpp
+@@ -209,6 +209,13 @@
+             err="SM86 MoRE: event allocation failed";return false;
+         }
+ #endif
++        if(basalt::core::exp_flag("sm86_monomoe_l2",0)==1) {
++            const size_t bytes=(size_t)g_->n_layers*32*sizeof(int32_t);
++            if(cudaMalloc((void**)&d->mono_last32,bytes)!=cudaSuccess ||
++               cudaMemset(d->mono_last32,0xff,bytes)!=cudaSuccess) {
++                err="SM86 MonoMoE: LAST32 allocation failed";return false;
++            }
++        }
+         std::memset(d->stage_host, 0, (size_t) LE * 8);
+         basalt::log::info("basalt verify", "SM86 device staging: 64 max-blob slots, live mapped aliases, asynchronous copy");
+     }
+@@ -358,6 +365,7 @@
+     if (d->stage_fork) cudaEventDestroy(d->stage_fork);
+     if (d->stage_join) cudaEventDestroy(d->stage_join);
+     if (d->more_join) cudaEventDestroy(d->more_join);
++    if (d->mono_last32) cudaFree(d->mono_last32);
+     if (d->stage_src) cudaFree(d->stage_src);
+     if (d->stage_host) cudaFreeHost(d->stage_host);
+     if (d->warm != nullptr) {
+--- a/src/models/qwen4exp/decode/verify/record_layer.cpp
++++ b/src/models/qwen4exp/decode/verify/record_layer.cpp
+@@ -36,6 +36,8 @@
+ namespace basalt::kernels {
+ bool hc8_gr_route_a3b(const FusedGrArgs*,int,const uint16_t*,float*,int32_t*,float*,bool,const uint16_t*,float*,void*);
+ }
++
++namespace basalt::kernels { void sm86_shared_expert_integrated(int,const float*,const NativeSharedWeights&,const void*,const uint16_t*,float*,float*,float*,float*,void*,void*); }
+ 
+ namespace basalt::core {
+ using namespace verify_detail;
+@@ -472,8 +474,16 @@
+         ra.res1 = v_.dm_->pdev >= 0 ? v_.dm_->res1 + l * g.n_expert : nullptr;
+         ra.cache_base = v_.hits_.cache_base; ra.slot_off = v_.dm_->slot_off; ra.blob = (long long) v_.hits_.blob;
+         ra.plan = v_.dm_->plan; ra.xq = v_.nat_xq_;
+-        if (v_.dm_->stage_src != nullptr && n * K <= 64)
++        if (v_.dm_->stage_src != nullptr && n * K <= 64) {
+             ra.stage_src = v_.dm_->stage_src + l * g.n_expert;
++#if BASALT_CUDA_CC == 86
++            if(N==2048 && g.n_ff==512 && g.n_expert==256 && K==8 && !v_.batch_rec_) {
++                ra.mono_small_first=basalt::core::exp_flag("sm86_monomoe_order",0)==1;
++                if(v_.dm_->mono_last32 && basalt::core::exp_flag("sm86_monomoe_l2",0)==1)
++                    ra.mono_last32=v_.dm_->mono_last32+l*32;
++            }
++#endif
++        }
+         const int64_t r = l - v_.lb_;
+         ra.ring_m = v_.dm_->m_ring + r; ra.x_m = v_.dm_->m_x + (size_t) r * v_.dm_->x_stride;
+         ra.xq_m = v_.dm_->m_xq + (size_t) r * v_.dm_->xq_stride;
+@@ -542,7 +552,23 @@
+         {
+         try {
+             PdlScope psh(false);   // the side chain's kernels follow each other
+-            if (sh_read)
++            const bool integrated = BASALT_CUDA_CC==86 && dm && v_.dm_->stage_src &&
++                !v_.batch_rec_ && !sh_read && !glue_on && N==2048 && g.n_ff==512 &&
++                n>=1 && n<=8 && nsw.gate_type==8 && nsw.up_type==8 && nsw.down_type==8 &&
++                basalt::core::exp_flag("sm86_monomoe_shared",0)==1;
++            if(integrated) {
++                // dec_moe_route has produced nat_xq_ on cs. Its ready
++                // event is re-recorded only after the router-gate event.
++                // Keep private scratch for SwiGLU, never overwrite nat_xq_.
++                if(sh_fork && (cudaEventRecord(v_.ev_fork_,cs)!=cudaSuccess ||
++                    cudaStreamWaitEvent(sh_stream,v_.ev_fork_,0)!=cudaSuccess)) {
++                    err="SM86 shared integration route wait failed";return false;
++                }
++                sm86_shared_expert_integrated(n,xm,nsw,v_.nat_xq_,
++                    sh_pair?nullptr:(const uint16_t*)wgi->data,v_.sh_gate_,v_.sh_up_,
++                    v_.sh_g_,v_.shared_,sh_stream,sh_pair&&sh_fork?(void*)v_.ev_rg_:nullptr);
++                if(l==v_.lb_) basalt::log::info("basalt verify","SM86 integrated Q8_0 shared expert captured T=%d",n);
++            } else if (sh_read)
+                 shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.n_ff, sh_stream, v_.sh_hi2_,
+                                          v_.ev_sh2_);
+             else
+--- a/src/models/qwen4exp/kernels/dec_moe.cuh
++++ b/src/models/qwen4exp/kernels/dec_moe.cuh
+@@ -49,7 +49,7 @@
+ // Writes start[0..ng], and per entry pos[i] (its place in the entry list) for entries of kind `want`, -1 else.
+ __device__ __forceinline__ void dm_group(const int32_t* s_ids, const int32_t* s_kind, int n, int want, int tid,
+                                          int32_t* s_first, int32_t* s_cnt, int32_t* s_gstart, int32_t* s_gidx,
+-                                         int32_t* s_pos, int32_t* start, int32_t* s_ng, int32_t* s_ne) {
++                                         int32_t* s_pos, int32_t* start, int32_t* s_ng, int32_t* s_ne, bool small_first=false) {
+     int first = tid, rank = 0, cnt = 0;
+     const bool mine = tid < n && s_kind[tid] == want;
+     if (mine) {
+@@ -68,7 +68,14 @@
+     __syncthreads();
+     if (mine && first == tid) {
+         int gi = 0, es = 0;
+-        for (int j = 0; j < tid; ++j) { gi += s_first[j]; es += s_cnt[j]; }
++        if(small_first) {
++            for(int j=0;j<n;++j)
++                if(s_first[j] && (s_cnt[j]<cnt || (s_cnt[j]==cnt && j<tid))) {
++                    ++gi;es+=s_cnt[j];
++                }
++        } else {
++            for (int j = 0; j < tid; ++j) { gi += s_first[j]; es += s_cnt[j]; }
++        }
+         s_gidx[tid] = gi;
+         s_gstart[tid] = es;
+         start[gi] = es;
+--- a/src/models/qwen4exp/kernels/dec_moe_kernels.cuh
++++ b/src/models/qwen4exp/kernels/dec_moe_kernels.cuh
+@@ -81,7 +81,26 @@
+         dm_xring_headers(a, s_ids, s_kind, n, tid, s_nx, ne, s_ncpu);
+     } else if (blockIdx.x == 0) {
+         DmPlan* p = a.plan;
+-        dm_group(s_ids, s_kind, n, 0, tid, s_first, s_cnt, s_gstart, s_gidx, s_pos, p->start, &s_ng, &s_ne);
++        // The previous window remembers IDs only. Resolve the current slot
++        // after any adaptive promotions, and never prefetch RAM aliases.
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++        if(a.stage_src && a.mono_last32) {
++          if(tid<32) {
++            const int id=a.mono_last32[tid];
++            if(id>=0 && id<a.n_expert) {
++                const int slot=a.res0[id];
++                if(slot>=0) {
++                    const uint8_t* addr=a.cache_base+(a.slot_off?(size_t)a.slot_off[slot]:(size_t)slot*a.blob);
++                    asm volatile("prefetch.global.L2 [%0];"::"l"(addr));
++                }
++            }
++            a.mono_last32[tid]=-1;
++          }
++          __syncthreads();
++        }
++#endif
++        dm_group(s_ids, s_kind, n, 0, tid, s_first, s_cnt, s_gstart, s_gidx, s_pos, p->start, &s_ng, &s_ne,
++                 a.stage_src && a.mono_small_first);
+         if (tid < n) {
+             const int32_t kd = s_kind[tid];
+             p->kind[tid] = kd;
+@@ -90,6 +109,8 @@
+                 p->tok[s_pos[tid]] = tid / a.k;
+                 if (s_first[tid]) {
+                     const int32_t slot = a.res0[s_ids[tid]];
++                    if(a.stage_src && a.mono_last32 && s_gidx[tid]<32)
++                        a.mono_last32[s_gidx[tid]]=s_ids[tid];
+                     p->ptr[s_gidx[tid]] = (unsigned long long) (a.cache_base + (a.slot_off ? (size_t) a.slot_off[slot]
+                                                                                               : (size_t) slot * (size_t) a.blob));
+                 }
+@@ -120,7 +141,7 @@
+         if (a.stage_src != nullptr) {
+             __syncthreads();
+             dm_group(s_ids, s_kind, n, 1, tid, s_first, s_cnt, s_gstart, s_gidx, s_pos,
+-                     p->stage_start, &s_ng, &s_ne);
++                     p->stage_start, &s_ng, &s_ne, a.mono_small_first);
+             if (tid < n && s_kind[tid] == 1) {
+                 p->stage_dst[s_pos[tid]] = tid;
+                 p->stage_tok[s_pos[tid]] = tid / a.k;
+--- a/src/models/qwen4exp/kernels/shared_expert.cu
++++ b/src/models/qwen4exp/kernels/shared_expert.cu
+@@ -42,6 +42,7 @@
+ #include "basalt/log.hpp"
+ 
+ namespace basalt::kernels {
++void sm86_shared_q80_pair(const void*,const void*,const void*,float*,float*,int,void*);
+ namespace {
+ 
+ constexpr int THREADS = 128;
+@@ -159,6 +160,30 @@
+     }
+     const cudaError_t e = cudaGetLastError();
+     if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
++}
++
++
++void sm86_shared_expert_integrated(int n_tok,const float* x,const NativeSharedWeights& nw,
++                                  const void* shared_xq,const uint16_t* gate_inp_bf16,float* gate,float* up,
++                                  float* g,float* out,void* stream,void* g_ready) {
++    if(n_tok<1||n_tok>8||!x||!shared_xq||!nw.q8_1||shared_xq==nw.q8_1||
++       !nw.gate_data||!nw.up_data||!nw.down_data||!gate||!up||!g||!out||!stream||
++       nw.gate_type!=8||nw.up_type!=8||nw.down_type!=8)
++        throw std::invalid_argument("SM86 integrated shared expert geometry");
++    constexpr int N=2048,I=512;
++    sm86_shared_q80_pair(nw.gate_data,nw.up_data,shared_xq,gate,up,n_tok,stream);
++    swiglu_down(nw,gate,up,out,I,N,n_tok,stream);
++    auto cs=(cudaStream_t)stream;
++    if(gate_inp_bf16==nullptr && g_ready)
++        if(cudaStreamWaitEvent(cs,(cudaEvent_t)g_ready,0)!=cudaSuccess)
++            throw std::runtime_error("SM86 shared gate wait failed");
++    if(gate_inp_bf16) {
++        if(n_tok>1) bf16_gemv_fp32_mmvf_multi(x,N,gate_inp_bf16,g,1,N,1,n_tok,stream);
++        else bf16_gemv_fp32_mmvf(x,gate_inp_bf16,g,N,1,stream);
++    }
++    sigmoid_scale_rows_kernel<<<dim3(N/THREADS,n_tok),THREADS,0,cs>>>(out,g,N);
++    const auto ec=cudaGetLastError();
++    if(ec!=cudaSuccess) throw std::runtime_error(std::string("SM86 shared expert: ")+cudaGetErrorString(ec));
+ }
+ 
+ void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* gate, float* up, float* out,
+--- a/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
++++ b/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
+@@ -28,6 +28,7 @@
+ #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+ #include "basalt/kernels/elementwise.hpp"
+ #include "basalt/kernels/iq_kernels.hpp"
++#include "basalt/kernels/native_mmvq.hpp"
+ #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
+ #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+ 
+@@ -584,7 +585,7 @@
+ 
+ }  // namespace
+ 
+-static int stage_sm86_test(bool direct, bool fused=false, bool more=false) {
++static int stage_sm86_test(bool direct, bool fused=false, bool more=false, bool mono=false) {
+     auto mark = [](const char* phase) { std::fprintf(stderr, "[stage] %s\n", phase); std::fflush(stderr); };
+     auto bounded_sync = [&](cudaStream_t stream, const char* phase) {
+         mark(phase);
+@@ -606,7 +607,8 @@
+     mark(direct ? "direct phase-by-phase" : "graph capture/replay");
+     // Ampere dfeba102: captured copy and relocated mapped source regression,
+     // adapted to the current DmRouteArgs/DmPlan ABI.
+-    constexpr int T=8, Kpick=8, E=64, N=256, Count=T*Kpick;
++    constexpr int T=8, Kpick=8, E=64, Count=T*Kpick;
++    const int N=mono?2048:256;
+     const int stride=fused?1048592:8192; // 1 MiB + 16: aligned, deliberately non-power-of-two
+     mark("allocate ids");
+     auto* ids=dmal<int32_t>(Count);
+@@ -621,6 +623,8 @@
+     auto* x=dmal<float>(T*N);
+     mark("allocate xq");
+     auto* xq=dmal<uint8_t>(T*(N/32)*36);
++    auto* qref=mono?dmal<uint8_t>(T*(N/32)*36):nullptr;
++    auto* last32=mono?dmal<int32_t>(32):nullptr;
+     mark("allocate plan");
+     auto* plan=dmal<K::DmPlan>(1);
+     mark("allocate stage");
+@@ -640,6 +644,16 @@
+     ck(cudaEventCreateWithFlags(&fork,cudaEventDisableTiming),"fork");
+     ck(cudaEventCreateWithFlags(&join,cudaEventDisableTiming),"join");
+     for (size_t i=0;i<(size_t)2*E*stride;++i) host[i]=(uint8_t)((i*17+(i/stride)*13+i/(4*stride))%251);
++    if(mono) {
++        std::mt19937 rng(324);
++        std::normal_distribution<float> nd(0.f,1.f);
++        std::vector<float> hx(T*N);
++        for(auto& f:hx)f=nd(rng);
++        ck(cudaMemcpyAsync(x,hx.data(),hx.size()*4,cudaMemcpyHostToDevice,main_cs),"finite routed activations");
++        ck(cudaMemsetAsync(last32,0xff,32*4,main_cs),"history init");
++        K::native_quantize_q8_1(x,qref,N,T,main_cs);
++        bounded_sync(main_cs,"reference q8 ready");
++    }
+     size_t errors=0;
+     const std::vector<int> sizes=fused?std::vector<int>{4096,8192,786448,1048592}:std::vector<int>{4096,8192};
+     for (int blob : sizes) {
+@@ -647,6 +661,7 @@
+         a.ids=ids; a.x=x; a.n_tok=T; a.k=Kpick; a.n_embd=N; a.n_expert=E;
+         a.res0=res; a.cache_base=resident; a.blob=blob;
+         a.plan=plan; a.xq=xq; a.stage_src=aliases; a.mode=1;
++        a.mono_small_first=mono;a.mono_last32=last32;
+         cudaGraph_t graph=nullptr; cudaGraphExec_t exec=nullptr;
+         auto launch = [&] {
+             mark("route");
+@@ -693,7 +708,7 @@
+             std::vector<unsigned long long> ha(E);
+             for (int e=0;e<E;++e) {
+                 hi[e]=rep==4?7:rep==5?e%2:rep==3 ? (e/8*3+e%8)%E : e;
+-                hr[e]=rep==2 || (rep==0 && e%3==0) ? e : -1;
++                hr[e]=rep==2 || ((rep==0 || (mono&&rep==3)) && e%3==0) ? e : -1;
+                 ha[e]=(unsigned long long)(mapped+(size_t)(rep%2*E+e)*stride);
+             }
+             if(rep==0) ha[61]=0;
+@@ -742,6 +757,35 @@
+             errors+=h.stage_count!=groups;
+             if(h.stage_count<0 || h.stage_count>64){++errors;continue;}
+             errors+=h.stage_start[h.stage_count]!=staged;
++            if(mono) {
++                auto q0=down(qref,T*(N/32)*36),q1=down(xq,T*(N/32)*36);
++                if(q0!=q1) {++errors;std::printf("MONO route/native q8 mismatch
++");}
++                auto hist=down(last32,32);
++                if(h.counts[0]<0 || h.counts[0]>Count){++errors;continue;}
++                int prev=0;
++                for(int q=0;q<h.counts[0];++q) {
++                    const int st=h.start[q],en=h.start[q+1];
++                    if(st<0||en>Count||st>=en){++errors;continue;}
++                    const int first=h.dst[st];
++                    if(first<0||first>=Count){++errors;continue;}
++                    const int eid=hi[first];
++                    errors+=en-st<prev;prev=en-st;
++                    if(q<32)errors+=hist[q]!=eid;
++                    errors+=h.ptr[q]!=(unsigned long long)(resident+(size_t)hr[eid]*blob);
++                    for(int j=st;j<en;++j) {
++                        const int pos=h.dst[j];
++                        if(pos<0||pos>=Count){++errors;continue;}
++                        errors+=hi[pos]!=eid||h.tok[j]!=pos/Kpick||h.kind[pos]!=0;
++                    }
++                }
++                for(int q=h.counts[0];q<32;++q)errors+=hist[q]!=-1;
++                prev=0;
++                for(int q=0;q<h.stage_count;++q) {
++                    const int cnt=h.stage_start[q+1]-h.stage_start[q];
++                    errors+=cnt<prev;prev=cnt;
++                }
++            }
+             mark("download staged bytes");
+             auto bytes=down(stage,(size_t)h.stage_count*blob);
+             int prefetched=0;
+@@ -803,6 +847,7 @@
+     ck(cudaEventDestroy(fork),"destroy fork");ck(cudaEventDestroy(join),"destroy join");
+     ck(cudaStreamDestroy(main_cs),"destroy main");ck(cudaStreamDestroy(copy_cs),"destroy copy");
+     for(void* p:{(void*)ids,(void*)res,(void*)aliases,(void*)x,(void*)xq,(void*)plan,(void*)stage,(void*)resident})ck(cudaFree(p),"free");
++    if(mono){ck(cudaFree(last32),"free history");ck(cudaFree(qref),"free qref");}
+     if(more){ck(cudaFree(predicted),"free predictions");ck(cudaFree(pred_alias),"free predicted aliases");ck(cudaFree(meta),"free meta");}
+     ck(cudaFreeHost(host),"free host");
+     std::fprintf(stderr,"[stage] DONE errors=%zu\n",errors);
+@@ -812,6 +857,8 @@
+ int main(int argc, char** argv) {
+     setvbuf(stdout, nullptr, _IONBF, 0);
+     setvbuf(stderr, nullptr, _IONBF, 0);
++    if (argc == 2 && std::strcmp(argv[1], "--stage-sm86-mono") == 0) return stage_sm86_test(false,true,true,true);
++    if (argc == 2 && std::strcmp(argv[1], "--stage-sm86-mono-direct") == 0) return stage_sm86_test(true,true,true,true);
+     if (argc == 2 && std::strcmp(argv[1], "--stage-sm86-more") == 0) return stage_sm86_test(false,true,true);
+     if (argc == 2 && std::strcmp(argv[1], "--stage-sm86-more-direct") == 0) return stage_sm86_test(true,true,true);
+     if (argc == 2 && std::strcmp(argv[1], "--stage-sm86-fused") == 0) return stage_sm86_test(false,true);
+--- a/tests/models/qwen4exp/kernels/native_grouped_parity.cpp
++++ b/tests/models/qwen4exp/kernels/native_grouped_parity.cpp
+@@ -741,6 +741,138 @@
+ constexpr int kGlueBenchRows = 12;   // the window rows the glue bench times (1 .. this)
+ 
+ int main(int argc, char** argv) {
++
++    if(argc==2 && std::string(argv[1])=="--sm86-monomoe-bench") {
++        setvbuf(stdout,nullptr,_IONBF,0);
++        cudaStream_t st=nullptr;ck(cudaStreamCreate(&st),"mono bench stream");
++        std::mt19937 rng(316);
++        cudaEvent_t e0,e1;ck(cudaEventCreate(&e0),"event");ck(cudaEventCreate(&e1),"event");
++        auto& e=basalt::core::diagnostics().exp;
++        e["sm86_iq_gu2"]=e["sm86_iq_down8"]=1;
++        const int pairs[][2]={{16,22},{17,21},{18,21},{21,21},{22,21},{19,16},{29,22}};
++        for(auto& p:pairs) for(int T:{1,4,8}) {
++            Setup S(p[0],p[1],2048,512,T,8,8,rng,st);
++            std::vector<std::vector<int>> plans={std::vector<int>(T*8,1),std::vector<int>(8,T)};
++            if(T>1) {
++                std::vector<int> mixed(4,T);mixed.insert(mixed.end(),4*T,1);plans.push_back(mixed);
++            }
++            for(size_t i=0;i<plans.size();++i) {
++                int ng=S.plan_sizes(plans[i],0,rng);
++                Layers Ls(S,ng);
++                ck(cudaDeviceSynchronize(),"bench setup ready");
++                cudaGraphExec_t ge[4]={};
++                for(int m=0;m<4;++m) {
++                    e["sm86_monomoe_gu"]=(m&1)?1:0;e["sm86_monomoe_down"]=(m&2)?1:0;
++                    e["sm86_monomoe_min_entries"]=4;
++                    ge[m]=make_graph(st,S,Ls,false,24,2);
++                }
++                std::vector<float> times[4];
++                // Rotate variant order each round to reduce clock/thermal bias.
++                for(int r=0;r<28;++r) for(int j=0;j<4;++j) {
++                    int m=(r+j)%4;float us=launch_us(st,ge[m],e0,e1);
++                    if(r>=8)times[m].push_back(us);
++                }
++                std::printf("MONO_BENCH %s/%s T=%d plan=%zu groups=%d base=%.3f gu=%.3f down=%.3f both=%.3f us\n",
++                    name_of(p[0]),name_of(p[1]),T,i,ng,median(times[0]),median(times[1]),median(times[2]),median(times[3]));
++                for(auto g:ge)ck(cudaGraphExecDestroy(g),"graph destroy");
++            }
++        }
++        e["sm86_monomoe_gu"]=e["sm86_monomoe_down"]=0;
++        cudaEventDestroy(e0);cudaEventDestroy(e1);cudaStreamDestroy(st);return 0;
++    }
++
++
++    if(argc==2 && std::string(argv[1])=="--sm86-monomoe") {
++        setvbuf(stdout,nullptr,_IONBF,0);
++        cudaStream_t st=nullptr;
++        ck(cudaStreamCreateWithFlags(&st,cudaStreamNonBlocking),"IQ A3B stream");
++        std::mt19937 rng(316);
++        const int pairs[][2]={{16,17},{16,21},{16,22},{17,17},{17,18},{17,21},{17,22},{18,18},{18,21},{19,16},{19,22},{21,17},{21,18},{21,21},{21,22},{22,18},{22,21},{22,22},{29,16},{29,17},{29,22}};
++        auto flags=[](int mode) {
++            auto& e=basalt::core::diagnostics().exp;
++            e["sm86_iq_gu2"]=1.0;
++            e["sm86_iq_down8"]=1.0;
++            e["sm86_monomoe_gu"]=(mode&1)?1.0:0.0;
++            e["sm86_monomoe_down"]=(mode&2)?1.0:0.0;
++            k::native_grouped_set_v1(false);
++            k::native_grouped_set_gu2(2);
++        };
++        int cases=0;
++        for(const auto& pair:pairs) {
++            int pair_cases=0;
++            for(int mn : {1,4}) for(int T=1;T<=8;++T) {
++                basalt::core::diagnostics().exp["sm86_monomoe_min_entries"]=mn;
++                Setup S(pair[0],pair[1],2048,512,T,8,8,rng,st);
++                // Setup's synchronous uploads are on the default stream; explicitly
++                // finish them before using our non-blocking test stream.
++                ck(cudaDeviceSynchronize(),"setup ready");
++                const std::vector<std::vector<int>> plans={
++                    {},{T},std::vector<int>(8,T),std::vector<int>(8*T,1)
++                };
++                for(size_t p=0;p<plans.size();++p) {
++                    const int ng=S.plan_sizes(plans[p],0,rng);
++                    ck(cudaDeviceSynchronize(),"plan ready");
++                    const int entries=std::accumulate(plans[p].begin(),plans[p].end(),0);
++                    const int64_t gy=p%2?2:24; // stride and production-like grid
++                    auto reset=[&] {
++                        ck(cudaMemsetAsync(S.out,0xff,S.out_floats*4,st),"output poison");
++                        ck(cudaMemsetAsync(S.scr,0xa5,S.scr_bytes,st),"scratch poison");
++                    };
++                    auto read=[&] {
++                        ck(cudaStreamSynchronize(st),"IQ result ready");
++                        std::vector<uint32_t> v(S.out_floats);
++                        ck(cudaMemcpy(v.data(),S.out,v.size()*4,cudaMemcpyDeviceToHost),"download output");
++                        return v;
++                    };
++                    auto call=[&] {
++                        k::native_expert_grouped(S.L,S.ptr,S.start,S.n,S.dst,S.tok,S.cap,S.cap,S.xq,S.scr,S.out,st,gy);
++                    };
++                    flags(0);reset();call();const auto ref=read();
++                    // Every output row is either wholly finite or still poisoned.
++                    int written=0;
++                    for(uint32_t bits:ref) {
++                        if(bits==0xffffffffu) continue;
++                        float x;std::memcpy(&x,&bits,4);
++                        if(!std::isfinite(x)) {std::printf("IQ reference nonfinite\n");return 1;}
++                        ++written;
++                    }
++                    if(written!=entries*2048) {std::printf("IQ reference coverage %d != %d\n",written,entries*2048);return 1;}
++                    for(int mode=1;mode<=3;++mode) {
++                        flags(mode);reset();call();auto got=read();
++                        auto same=[&](const std::vector<uint32_t>& v,const char* path) {
++                            if(v==ref)return true;
++                            size_t diff=0;for(size_t i=0;i<v.size();++i)diff+=v[i]!=ref[i];
++                            std::printf("IQ DIFF %s/%s T=%d plan=%zu mode=%d %s %zu/%zu\n",
++                                        name_of(pair[0]),name_of(pair[1]),T,p,mode,path,diff,v.size());
++                            return false;
++                        };
++                        if(!same(got,"direct"))return 1;
++                        // Replay only the combined optimization. Each individual change
++                        // has already been compared in the direct calls above.
++                        if(mode==3) {
++                            cudaGraph_t graph=nullptr;cudaGraphExec_t exec=nullptr;
++                            ck(cudaStreamBeginCapture(st,cudaStreamCaptureModeThreadLocal),"IQ capture");
++                            call();
++                            ck(cudaStreamEndCapture(st,&graph),"IQ capture end");
++                            ck(cudaGraphInstantiateWithFlags(&exec,graph,0),"IQ instantiate");
++                            for(int rep=0;rep<2;++rep) {
++                                reset();ck(cudaGraphLaunch(exec,st),"IQ replay");
++                                if(!same(read(),"graph"))return 1;
++                            }
++                            ck(cudaGraphExecDestroy(exec),"IQ graph exec destroy");
++                            ck(cudaGraphDestroy(graph),"IQ graph destroy");
++                        }
++                        ++pair_cases;++cases;
++                    }
++                }
++            }
++            std::printf("MONOMOE BITWISE %s/%s: %d/192 direct cases; combined graph replays passed\n",
++                        name_of(pair[0]),name_of(pair[1]),pair_cases);
++        }
++        flags(0);cudaStreamDestroy(st);
++        std::printf("MONOMOE CASES %d/%zu\n",cases,sizeof(pairs)/sizeof(pairs[0])*192);
++        return cases==(int)(sizeof(pairs)/sizeof(pairs[0])*192)?0:1;
++    }
+ 
+     if(argc==2 && std::string(argv[1])=="--sm86-a3b-iq") {
+         setvbuf(stdout,nullptr,_IONBF,0);
+--- a/tests/models/qwen4exp/kernels/shared_expert_parity.cpp
++++ b/tests/models/qwen4exp/kernels/shared_expert_parity.cpp
+@@ -16,6 +16,8 @@
+ #include "basalt/kernels/bf16_bits.hpp"
+ #include "basalt/kernels/f16_bits.hpp"
+ #include "basalt/kernels/quantize_act.hpp"
++#include "basalt/kernels/native_mmvq.hpp"
++#include <string>
+ #include "basalt/models/qwen4exp/kernels/s_gemv.hpp"
+ #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
+ 
+@@ -28,6 +30,8 @@
+ #include <cstring>
+ #include <random>
+ #include <vector>
++
++namespace basalt::kernels { void sm86_shared_expert_integrated(int,const float*,const NativeSharedWeights&,const void*,const uint16_t*,float*,float*,float*,float*,void*,void*); }
+ 
+ namespace {
+ 
+@@ -77,9 +81,99 @@
+     return (float) (code - 1) * scales[(size_t) (row * (n_in / 64) + i / 64)];
+ }
+ 
++
++int sm86_shared_check() {
++    using namespace basalt::kernels;
++    constexpr int N=2048,I=512,T=8;
++    cudaStream_t cs=nullptr;
++    check(cudaStreamCreateWithFlags(&cs,cudaStreamNonBlocking),"shared stream");
++    std::mt19937 rng(792);
++    std::normal_distribution<float> nd(0.f,1.f);
++    std::vector<void*> owned;
++    auto alloc=[&](size_t n)->void* {
++        void* p=nullptr;check(cudaMalloc(&p,n),"shared alloc");owned.push_back(p);return p;
++    };
++    auto upload=[&](void* p,const void* h,size_t n) {
++        check(cudaMemcpyAsync(p,h,n,cudaMemcpyHostToDevice,cs),"upload");
++        check(cudaStreamSynchronize(cs),"upload ready");
++    };
++    auto weights=[&](int in,int out)->void* {
++        std::vector<uint8_t> v((size_t)in/32*out*34);
++        for(size_t b=0;b<v.size();b+=34) {
++            uint16_t scale=f16_from_f32(.001f*(1+(rng()%8)));
++            std::memcpy(&v[b],&scale,2);
++            for(int j=0;j<32;++j)v[b+2+j]=(uint8_t)(int8_t)((int)(rng()%255)-127);
++        }
++        void* p=alloc(v.size());upload(p,v.data(),v.size());return p;
++    };
++    NativeSharedWeights w;
++    w.gate_type=w.up_type=w.down_type=8;
++    w.gate_data=weights(N,I);w.up_data=weights(N,I);w.down_data=weights(I,N);
++    std::vector<float> hx((size_t)T*N);
++    std::vector<uint16_t> hgate(N);
++    for(auto& x:hx)x=nd(rng);
++    for(auto& x:hgate)x=bf16_from_f32(.02f*nd(rng));
++    auto* x=(float*)alloc(hx.size()*4);upload(x,hx.data(),hx.size()*4);
++    auto* wg=(uint16_t*)alloc(N*2);upload(wg,hgate.data(),N*2);
++    const size_t qb=native_q8_1_bytes(N,T);
++    void* immutable=alloc(qb);void* scratch0=alloc(qb);void* scratch1=alloc(qb);
++    float* b[2][4];
++    for(int j=0;j<2;++j) {
++        b[j][0]=(float*)alloc(T*I*4);b[j][1]=(float*)alloc(T*I*4);
++        b[j][2]=(float*)alloc(T*4);b[j][3]=(float*)alloc(T*N*4);
++    }
++    int cases=0;
++    for(int n=1;n<=T;++n) {
++        const size_t qn=native_q8_1_bytes(N,n);
++        native_quantize_q8_1(x,immutable,N,n,cs);
++        w.q8_1=scratch0;
++        shared_expert_multi(n,x,w,wg,b[0][0],b[0][1],b[0][2],b[0][3],N,I,cs);
++        check(cudaStreamSynchronize(cs),"reference done");
++        std::vector<uint8_t> qref(qn),qgot(qn);
++        check(cudaMemcpy(qref.data(),immutable,qn,cudaMemcpyDeviceToHost),"download input");
++        w.q8_1=scratch1;
++        auto launch=[&] {
++            sm86_shared_expert_integrated(n,x,w,immutable,wg,b[1][0],b[1][1],b[1][2],b[1][3],cs,nullptr);
++        };
++        auto equal=[&] {
++            check(cudaStreamSynchronize(cs),"shared done");
++            const int sizes[]={n*I,n*I,n,n*N};
++            for(int j=0;j<4;++j) {
++                std::vector<float>a(sizes[j]),z(sizes[j]);
++                check(cudaMemcpy(a.data(),b[0][j],a.size()*4,cudaMemcpyDeviceToHost),"read reference");
++                check(cudaMemcpy(z.data(),b[1][j],z.size()*4,cudaMemcpyDeviceToHost),"read candidate");
++                for(size_t i=0;i<a.size();++i) if(!std::isfinite(z[i])||std::memcmp(&a[i],&z[i],4)) {
++                    std::printf("SHARED DIFF T=%d matrix=%d index=%zu\n",n,j,i);return false;
++                }
++            }
++            check(cudaMemcpy(qgot.data(),immutable,qn,cudaMemcpyDeviceToHost),"verify immutable q8");
++            return qref==qgot;
++        };
++        auto reset=[&] {
++            const int sizes[]={n*I,n*I,n,n*N};
++            for(int j=0;j<4;++j)check(cudaMemsetAsync(b[1][j],0xff,sizes[j]*4,cs),"poison");
++        };
++        reset();launch();if(!equal())return 1;
++        cudaGraph_t graph=nullptr;cudaGraphExec_t ge=nullptr;
++        check(cudaStreamBeginCapture(cs,cudaStreamCaptureModeThreadLocal),"capture");
++        launch();
++        check(cudaStreamEndCapture(cs,&graph),"end capture");
++        check(cudaGraphInstantiateWithFlags(&ge,graph,0),"instantiate");
++        for(int r=0;r<2;++r) {
++            reset();check(cudaGraphLaunch(ge,cs),"replay");if(!equal())return 1;
++        }
++        check(cudaGraphExecDestroy(ge),"destroy exec");check(cudaGraphDestroy(graph),"destroy graph");
++        ++cases;std::printf("SHARED BITWISE T=%d, gate/up/scalar/output and immutable q8\n",n);
++    }
++    for(void* p:owned)cudaFree(p);
++    cudaStreamDestroy(cs);
++    std::printf("SHARED CASES %d/8\n",cases);return cases==8?0:1;
++}
++
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
++    if(argc==2 && std::string(argv[1])=="--sm86-integrated") {setvbuf(stdout,nullptr,_IONBF,0);return sm86_shared_check();}
+     bool selftest = false;
+     for (int i = 1; i < argc; ++i) {
+         if (std::string(argv[i]) == "--selftest") selftest = true;

@@ -1,0 +1,331 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -3124,3 +3124,21 @@
+     target_include_directories(model_qwen4exp_prefill PRIVATE compat/q4s/engine/include)
+   endif()
+ endif()
++
++# Native Strata reader shared by the trunk's arena and the MTP loader (SM86).
++if(BASALT_CUDA_CC STREQUAL "86")
++  file(GLOB BASALT_Q4S_ZSTD CONFIGURE_DEPENDS
++    compat/q4s/engine/third_party/zstd-dec/common/*.c
++    compat/q4s/engine/third_party/zstd-dec/decompress/*.c)
++  add_library(basalt_q4s_zstd STATIC ${BASALT_Q4S_ZSTD})
++  target_include_directories(basalt_q4s_zstd PRIVATE compat/q4s/engine/third_party/zstd-dec)
++  target_compile_definitions(basalt_q4s_zstd PRIVATE ZSTD_DISABLE_ASM=1)
++  add_library(basalt_q4s_reader STATIC compat/q4s/q4s_source.cpp compat/q4s/engine/src/artifact/strata_reader.cpp)
++  target_include_directories(basalt_q4s_reader PRIVATE compat/q4s compat/q4s/engine/include
++    compat/q4s/engine/src/q4lite compat/q4s/engine/third_party/zstd-dec)
++  target_link_libraries(basalt_q4s_reader PRIVATE basalt_q4s_zstd)
++  target_link_libraries(tiers PRIVATE basalt_q4s_reader)
++  if(BASALT_MODEL_QWEN4EXP)
++    target_link_libraries(model_qwen4exp_engine PRIVATE basalt_q4s_reader)
++  endif()
++endif()
+--- a/src/kernels/cpu/expert_layout.cpp
++++ b/src/kernels/cpu/expert_layout.cpp
+@@ -300,6 +300,17 @@
+             }
+             NativeFmt f;
+             if (!native_fmt(x.gu, x.d, n_embd, n_ff, f, err, swiglu_limit, x.up)) return false;
++#if BASALT_CUDA_CC == 86
++            // Native Q4S's header defines each expert's codecs; the slot length
++            // is supplied by the validated container directory, not GGUF rows.
++            if (f.gu_type == 150) {
++                if (L.fmt[(size_t) l].gu_type != 150 || x.blob < 256 ||
++                    x.blob > kQ4sMaxSlot || x.blob % 256) {
++                    err = "Q4S: invalid compact expert slot"; return false;
++                }
++                f.bytes = x.blob;
++            }
++#endif
+             if (f.bytes != x.blob) {
+                 err = "expert layout: layer " + std::to_string(l) + " expert " + std::to_string(x.expert) + " blob is " +
+                       std::to_string(x.blob) + " B but its formats make " + std::to_string(f.bytes);
+--- a/src/core/expert_source.cpp
++++ b/src/core/expert_source.cpp
+@@ -1,5 +1,6 @@
+ #if BASALT_CUDA_CC == 86
+ #include "q4s_blob_layout.hpp"
++#include "q4s_source.hpp"
+ #endif
+ // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
+ #include "basalt/core/expert_source.hpp"
+@@ -1787,13 +1788,38 @@
+     }
+     const int64_t blob = (int64_t) lay.max_blob;
+     const uint64_t want = lay.total;
++    bool direct_strata = false;
++#if BASALT_CUDA_CC == 86
++    basalt::compat::Q4sExpertSource q4s;
++    direct_strata = files_in.experts.whole() && path.size() >= 7 &&
++                    path.compare(path.size() - 7, 7, ".strata") == 0;
++    if (direct_strata) {
++        if (!shared_arena_file.empty()) {
++            err = "native Strata: shared expert arena is not supported"; return false;
++        }
++        if (!q4s.open(path, (int)n_layers, (int)n_expert, false, err)) return false;
++        for (int64_t l = 0; l < n_layers; ++l) {
++            if (lay.fmt[(size_t)l].gu_type != 150 || !lay.has_per_expert(l)) {
++                err = "native Strata: compact Q4S layout required"; return false;
++            }
++            for (int64_t e = 0; e < n_expert; ++e) {
++                const auto* h = q4s.header((int)l, (int)e);
++                const uint64_t need = (256ull + h->body_bytes + 255ull) & ~255ull;
++                if (lay.gu_type(l,e) != 150 || lay.up_type(l,e) != 150 ||
++                    lay.d_type(l,e) != 150 || lay.blob_size(l,e) != need) {
++                    err = "native Strata: directory/layout mismatch"; return false;
++                }
++            }
++        }
++    }
++#endif
+ 
+     // SIZE CHECK BEFORE THE ALLOCATION, not after.  A wrong file should name the two numbers rather than spend a
+     // minute of loading first.
+     {
+         if (!files_in.experts.exists()) { err = "ArenaExpertSource: cannot open " + path; return false; }
+         const uint64_t got = files_in.experts.size();
+-        if (got != want && got != want + (uint64_t) blob) {   // + one blob: a file padded for whole-slot copies
++        if (!direct_strata && got != want && got != want + (uint64_t) blob) {   // + one blob: a file padded for whole-slot copies
+             char buf[400];
+             std::snprintf(buf, sizeof buf,
+                           "ArenaExpertSource: %s is %llu B but %lld layers x %lld experts (blobs up to %lld B) "
+@@ -1861,6 +1887,27 @@
+               (why.empty() ? std::string{} : ": " + why);
+         return false;
+     }
++    const auto arena_t0 = std::chrono::steady_clock::now();
++    if (direct_strata) {
++#if BASALT_CUDA_CC == 86
++        for (int64_t l = 0; l < n_layers; ++l) {
++            for (int64_t e = 0; e < n_expert; ++e) {
++                const size_t slot = (size_t)lay.blob_size(l,e);
++                auto* dst = a->data() + (size_t)lay.blob_offset(l,e);
++                size_t written = 0;
++                if (!q4s.copy_blob_into((int)l,(int)e,dst,slot,written,err)) {
++                    delete a; return false;
++                }
++                std::memset(dst + written, 0, slot - written);
++            }
++        }
++        std::memset(a->data() + want, 0, (size_t)blob);
++        basalt::log::info("basalt generate", "native Strata: %lld compact experts loaded directly into RAM (%llu B)",
++                         (long long)(n_layers*n_expert),(unsigned long long)want);
++#else
++        delete a; err = "native Strata requires SM86"; return false;
++#endif
++    } else {
+     // read through the file cache, which a warm restart serves from
+     const int fd = basalt::platform::open_fd_utf8(path);
+     if (fd < 0) {
+@@ -1879,16 +1926,16 @@
+         arena_plan.add(it);
+     }
+     Loader arena_loader(std::max(threads, 1));
+-    const auto arena_t0 = std::chrono::steady_clock::now();
+     std::string read_err;
+     const bool read_ok = arena_loader.run(arena_plan, read_err);
+-    const double arena_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - arena_t0).count();
+     basalt::platform::close_fd(fd);
+     if (!read_ok) {
+         delete a;
+         err = "ArenaExpertSource: the expert load was refused: " + read_err;
+         return false;
+     }
++    }
++    const double arena_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - arena_t0).count();
+     arena_ = a;
+     base_ = a->data();
+     pinned_bytes_ = a->registered_bytes;
+--- a/src/models/qwen4exp/load/engine_run.cpp
++++ b/src/models/qwen4exp/load/engine_run.cpp
+@@ -4,6 +4,7 @@
+ // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
+ #include <cuda_runtime.h>
+ #include <cstdlib>
++#include <cstring>
+ 
+ #include "basalt/models/vram_reserve.hpp"
+ #include "basalt/program/flag_rules.hpp"
+@@ -35,6 +36,7 @@
+     std::string& ppl_out = o.ppl_out;
+     basalt::core::ModelSources srcs;
+     basalt::core::ModelFile model_file, df_sidecar, mtp_sidecar;
++    bool native_strata_trunk = false;
+     bool dense_pack = false;   // no routed experts: none of the expert tiers, cache, pool or peers exist
+     {
+         std::string merr;
+@@ -42,6 +44,51 @@
+             return fatal_start_error("--model: " + merr);
+         }
+         basalt::core::model_sources(model_file, srcs);
++        // A thin dense companion binds the original Strata file; the routed
++        // experts are never materialized in a second model file.
++        auto external_strata = [&](const basalt::core::ModelFile& pack, const char* key,
++                                   basalt::core::FileRange& dest) -> bool {
++            const auto* record = pack.meta().get(key);
++            if (!record) return true;
++#if BASALT_CUDA_CC == 86
++            const auto* p = record->get("path");
++            const auto* n = record->get("bytes");
++            const auto* h = record->get("sha256");
++            if (!dest.empty() || !p || !p->is_string() || !n ||
++                n->type != basalt::core::Json::Type::Int || n->neg || !h ||
++                !h->is_string() || h->s.size() != 64 || p->s.size() < 7 ||
++                p->s.compare(p->s.size()-7,7,".strata") != 0) {
++                merr = "native Strata: invalid external source record"; return false;
++            }
++            basalt::core::FileRange source(p->s);
++            if (!source.exists() || source.size() != n->u64()) {
++                merr = "native Strata: source size or path differs from companion"; return false;
++            }
++            uint8_t magic[8]{};
++            if (!basalt::core::read_range_at(source,0,magic,8,merr) ||
++                std::memcmp(magic,"STRATA\0\1",8)!=0) {
++                merr = "native Strata: invalid source magic"; return false;
++            }
++            dest = std::move(source); return true;
++#else
++            merr = "native Strata requires SM86"; return false;
++#endif
++        };
++        native_strata_trunk = model_file.meta().get("native_strata_trunk") != nullptr;
++        if (!external_strata(model_file,"native_strata_trunk",srcs.experts))
++            return fatal_start_error(merr);
++        if (native_strata_trunk) {
++            // First supported runtime uses a compact resident arena, not fixed
++            // device slots, mmap, or the resident complement's file-extent path.
++            if (o.mmap_experts || o.resident_cpu_experts || !o.shared_expert_arena.empty() ||
++                o.gpus.mode != basalt::program::GpuMode::One ||
++                basalt::core::exp_flag("sm86_gpu_experts",0)!=0 ||
++                basalt::core::exp_flag("sm86_device_stage",0)!=0 ||
++                basalt::core::exp_flag("sm86_dm_tail",0)!=0)
++                return fatal_start_error("native Strata: single GPU compact arena; omit mmap/resident-experts and fixed-slot staging flags");
++            o.adapt_every=0;
++            o.pcie_frac=0.0;
++        }
+         context.dflash2_meta = &model_file.meta();
+         if (const char* path = std::getenv("BASALT_DFLASH2_PACK"); path && *path) {
+             if (!df_sidecar.open(path, merr) || !df_sidecar.load_meta(merr))
+@@ -52,9 +99,12 @@
+             basalt::log::info("basalt dflash2", "external drafter: %s", path);
+         }
+         if (const char* path = std::getenv("BASALT_MTP_PACK"); path && *path) {
+-            if (!mtp_sidecar.open(path, merr)) return fatal_start_error("external MTP: " + merr);
++            if (!mtp_sidecar.open(path, merr) || !mtp_sidecar.load_meta(merr))
++                return fatal_start_error("external MTP: " + merr);
+             basalt::core::ModelSources ms;
+             basalt::core::model_sources(mtp_sidecar, ms);
++            if (!external_strata(mtp_sidecar,"native_strata_mtp",ms.mtp_experts))
++                return fatal_start_error(merr);
+             if (ms.mtp_dense.empty() || ms.mtp_dense_index.empty() || ms.mtp_experts.empty() || ms.mtp_experts_layout.empty())
+                 return fatal_start_error("external MTP: missing dense, index, expert or layout section");
+             srcs.mtp_dense = ms.mtp_dense;
+@@ -373,7 +423,9 @@
+                basalt::core::exp_flag("sm86_monomoe_shared",0)!=0)
+                 return fatal_start_error("Q4S: explicit sm86_q4s=1, single GPU A3B and independent shared expert required");
+             for(int64_t l=0;l<g0.n_layers;++l)
+-                if(!basalt::kernels::cpu::q4s_layer(lay,l))
++                if(native_strata_trunk ? (!lay.has_per_expert(l) ||
++                      lay.fmt[(size_t)l].gu_type!=150 || lay.fmt[(size_t)l].up_type!=150 ||
++                      lay.fmt[(size_t)l].d_type!=150) : !basalt::kernels::cpu::q4s_layer(lay,l))
+                     return fatal_start_error("Q4S: mixed trunk formats not supported");
+             if(!strata::kernels::q4s_init(-1))return fatal_start_error("Q4S: device tables initialization failed");
+ #else
+@@ -446,7 +498,8 @@
+                             return fatal_start_error(msg);
+                         }
+                     } else if (gt != f.gu_type || dt != f.d_type || ut != f.up_type ||
+-                               lay.blob_size(l, e) != lay.blob_bytes(l)) {
++                               (lay.blob_size(l, e) != lay.blob_bytes(l) &&
++                                !(native_strata_trunk && f.gu_type==150))) {
+                         char msg[224];
+                         std::snprintf(msg, sizeof msg,
+                                       "layer %lld expert %lld: non-STQ v8 per-expert types or blob sizes must match the layer line",
+--- a/src/models/qwen4exp/decode/mtp/tensors.cpp
++++ b/src/models/qwen4exp/decode/mtp/tensors.cpp
+@@ -1,5 +1,6 @@
+ #if BASALT_CUDA_CC == 86
+ #include "q4s_blob_layout.hpp"
++#include "q4s_source.hpp"
+ #endif
+ #include "common.hpp"
+ 
+@@ -78,8 +79,18 @@
+                    g.n_embd!=2048 || g.n_ff!=512 || read_num("n_expert")!=256 || g.n_expert!=256)
+                     throw std::invalid_argument("Q4S geometry");
+                 const uint64_t stride=read_num("blob_bytes");
+-                if(stride<256 || stride%256 || stride>4ull*1024*1024 || size!=256*stride)
++                if(stride<256 || stride%256 || stride>4ull*1024*1024)
+                     throw std::invalid_argument("Q4S stride");
++                const bool direct = files.experts.whole() && files.experts.path.size()>=7 &&
++                    files.experts.path.compare(files.experts.path.size()-7,7,".strata")==0;
++                if (direct) {
++                    basalt::compat::Q4sExpertSource source;
++                    if(!source.open(files.experts.path,1,256,true,err))return false;
++                    const uint64_t expected=(source.max_blob()+255ull)&~255ull;
++                    if(stride!=expected){err="mtp: native Strata stride mismatch";return false;}
++                    type=150;blob=stride;count=256;return true;
++                }
++                if(size!=256*stride)throw std::invalid_argument("Q4S stride");
+                 for(uint32_t e=0;e<256;++e) {
+                     strata::core::Q4sBlobHeader h;
+                     if(!read_range_at(files.experts,e*stride,&h,sizeof(h),err))return false;
+--- a/src/models/qwen4exp/decode/mtp/load.cpp
++++ b/src/models/qwen4exp/decode/mtp/load.cpp
+@@ -1,5 +1,6 @@
+ #if BASALT_CUDA_CC == 86
+ #include "strata/kernels/q4s_expert.hpp"
++#include "q4s_source.hpp"
+ #endif
+ #include "basalt/core/gpu_mem_info.hpp"
+ #include "basalt/core/device_copy.hpp"
+@@ -128,18 +129,39 @@
+     // ---- the routed experts, one Q2_0 blob each
+     {
+         const uint64_t bytes = (uint64_t) g.n_expert * expert_blob_bytes_;
+-        if (files.experts.empty() || !files.experts.exists() || files.experts.size() < bytes) {
++        const bool direct = q4s_mtp && files.experts.whole() && files.experts.path.size()>=7 &&
++            files.experts.path.compare(files.experts.path.size()-7,7,".strata")==0;
++        if (files.experts.empty() || !files.experts.exists() || (!direct && files.experts.size() < bytes)) {
+             err = "mtp: " + files.experts.path + " is missing or shorter than the draft layer's experts";
+             return false;
+         }
+         if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the draft layer's experts do not fit in VRAM"; return false; }
+-        LoadItem it;
+-        it.file = plan.file(files.experts.path);
+-        it.off = files.experts.offset;
+-        it.bytes = bytes;
+-        it.dev = experts_;
+-        it.device = device_;
+-        plan.add(it);
++        if (direct) {
++#if BASALT_CUDA_CC == 86
++            basalt::compat::Q4sExpertSource source;
++            if(!source.open(files.experts.path,1,256,true,err))return false;
++            std::vector<uint8_t> slot((size_t)expert_blob_bytes_);
++            for(int e=0;e<256;++e) {
++                size_t written=0;
++                if(!source.copy_blob_into(0,e,slot.data(),slot.size(),written,err))return false;
++                std::memset(slot.data()+written,0,slot.size()-written);
++                const auto rc=cudaMemcpy((uint8_t*)experts_+uint64_t(e)*expert_blob_bytes_,
++                    slot.data(),slot.size(),cudaMemcpyHostToDevice);
++                if(rc!=cudaSuccess){err=std::string("mtp: native Strata upload: ")+cudaGetErrorString(rc);return false;}
++            }
++            basalt::log::info("basalt mtp","native Strata experts uploaded directly (256 slots)");
++#else
++            err="mtp: native Strata requires SM86";return false;
++#endif
++        } else {
++            LoadItem it;
++            it.file = plan.file(files.experts.path);
++            it.off = files.experts.offset;
++            it.bytes = bytes;
++            it.dev = experts_;
++            it.device = device_;
++            plan.add(it);
++        }
+         vram_ += bytes;
+     }
+     const char* required[] = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",

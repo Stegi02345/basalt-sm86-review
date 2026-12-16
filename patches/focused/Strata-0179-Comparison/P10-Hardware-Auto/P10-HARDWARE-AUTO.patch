@@ -1,0 +1,266 @@
+--- /dev/null
++++ b/src/models/qwen4exp/load/sm86_auto_policy.hpp
+@@ -0,0 +1,37 @@
++// Pure sizing rules. No CUDA, system calls or allocations here.
++#pragma once
++#include <algorithm>
++#include <cstdint>
++namespace basalt::models::qwen4exp::hw_auto {
++constexpr uint64_t MiB=1ull<<20, GiB=1ull<<30;
++inline uint64_t sub(uint64_t a,uint64_t b) {return a>b?a-b:0;}
++inline uint64_t sum(uint64_t a,uint64_t b) {return a>UINT64_MAX-b?UINT64_MAX:a+b;}
++struct Memory {
++    uint64_t ram_available=0, ram_total=0, commit_free=0;
++    bool commit_known=false;
++};
++// Before the compact arena is loaded: leave reserve plus a conservative 2 GiB
++// for dense mappings, runtime overhead, checkpoints and later prompt buffers.
++inline int64_t compact_chunk(Memory m,uint64_t arena,uint64_t reserve,int64_t context,int64_t ceiling) {
++    uint64_t fixed=sum(sum(arena,reserve),2*GiB);
++    uint64_t room=sub(m.ram_available,fixed);
++    if(m.commit_known)room=(std::min)(room,sub(m.commit_free,fixed));
++    int64_t chunk=room>=8*GiB?1024:room>=4*GiB?512:256;
++    return (std::max)(int64_t(0),(std::min)({chunk,context,ceiling}));
++}
++// Additional device allocations on Windows may consume system commit.
++// At cache sizing time the arena and weights already exist: do not charge
++// them again. Retain the greater of the configured system reserve and 3 GiB,
++// plus unallocated runtime/host buffers. Unknown commit leaves VRAM sizing alone.
++inline uint64_t cache_budget(Memory m,uint64_t gpu_room,uint64_t reserve,uint64_t late_host,uint64_t late_device) {
++    if(!m.commit_known)return gpu_room;
++    uint64_t leave=sum(sum((std::max)(reserve,3*GiB),late_host),late_device);
++    return (std::min)(gpu_room,sub(m.commit_free,leave));
++}
++inline uint64_t host_prompt_bytes(int64_t chunk,int64_t embd) {
++    if(chunk<=0||embd<=0)return 0;
++    // Two PLE float staging buffers; no peer handoff in this single GPU policy.
++    if(uint64_t(chunk)>UINT64_MAX/8/uint64_t(embd))return UINT64_MAX;
++    return uint64_t(chunk)*uint64_t(embd)*8;
++}
++}
+--- /dev/null
++++ b/src/models/qwen4exp/load/sm86_auto_runtime.hpp
+@@ -0,0 +1,41 @@
++#pragma once
++#include "sm86_auto_policy.hpp"
++#include "basalt/platform/memory.hpp"
++#include "basalt/core/diag.hpp"
++#include "basalt/core/gpu_mem_info.hpp"
++#include "basalt/models/qwen4exp/options.hpp"
++#if defined(_WIN32)
++#include "basalt/platform/win.hpp"
++#endif
++namespace basalt::models::qwen4exp::hw_auto {
++inline bool enabled() {
++#if BASALT_CUDA_CC == 86
++    return basalt::core::exp_flag("sm86_hw_auto",0)==1;
++#else
++    return false;
++#endif
++}
++inline bool eligible(const Options& o) {
++    if(!enabled() || o.gpus.mode!=basalt::program::GpuMode::One || o.batch>1 || o.max_running>1)return false;
++    int dev=0;cudaDeviceProp p{};
++    if(cudaGetDevice(&dev)!=cudaSuccess || cudaGetDeviceProperties(&p,dev)!=cudaSuccess) {
++        (void)cudaGetLastError();return false;
++    }
++    return p.major==8 && p.minor==6;
++}
++inline Memory memory() {
++    Memory m;
++    m.ram_available=basalt::platform::available_memory();
++    m.ram_total=basalt::platform::total_physical_memory();
++#if defined(_WIN32)
++    MEMORYSTATUSEX ms{};ms.dwLength=sizeof(ms);
++    if(GlobalMemoryStatusEx(&ms)) {
++        m.commit_known=true;m.commit_free=ms.ullAvailPageFile;
++    }
++#endif
++    return m;
++}
++inline void default_exp(const char* key,double v) {
++    basalt::core::diagnostics().exp.emplace(key,v);
++}
++}
+--- a/src/models/qwen4exp/load/engine_run.cpp
++++ b/src/models/qwen4exp/load/engine_run.cpp
+@@ -20,6 +20,7 @@
+ #include "basalt/platform/compiler.hpp"
+ #include "basalt/platform/file.hpp"
+ #include "context.hpp"
++#include "sm86_auto_runtime.hpp"
+ #include "basalt/models/qwen4exp/decode/native_dense.hpp"
+ #include "dense_i8.hpp"
+ #include "../../../program/generate/run.hpp"
+@@ -364,6 +365,13 @@
+             o.prefill_auto=false;
+             o.prefill_auto_fit=false;
+             o.prefill_chunk=std::min<int64_t>(512,o.max_context);
++            if(hw_auto::eligible(o)) {
++                const auto* rec=model_file.meta().get("native_strata_trunk");
++                const auto* bytes=rec?rec->get("expert_bytes"):nullptr;
++                if(bytes && bytes->type==basalt::core::Json::Type::Int && !bytes->neg)
++                    o.prefill_chunk=hw_auto::compact_chunk(hw_auto::memory(),bytes->u64(),
++                        basalt::platform::ram_reserve(),o.max_context,o.prefill_auto_max);
++            }
+             basalt::log::info("basalt generate","native Strata: conservative prefill chunk %lld (auto disabled)",
+                              (long long)o.prefill_chunk);
+         }
+@@ -384,6 +392,19 @@
+         // A stage's prompt path borrows from that stage's own expert cache: the loan is the tail of the stage's own
+         // cache (see `PfPart` in the serve block), and outside the prompt that tail is expert cache, so a large chunk
+         // costs a stage nothing permanent.
++    }
++    if(hw_auto::eligible(o)) {
++        // Explicit --kv and --exp values win. No speculative arithmetic or
++        // new GPU kernels are selected solely by card name.
++        if(o.kv.empty())o.kv="k8v4";
++        if(native_strata_trunk) {
++            hw_auto::default_exp("sm86_q4s",1);
++            hw_auto::default_exp("q4s_avx2",1);
++        }
++        const auto m=hw_auto::memory();
++        basalt::log::info("basalt generate","SM86 auto: RAM free %.2f GiB, commit free %s%.2f GiB, KV %s; existing expert/worker planners retained",
++            double(m.ram_available)/hw_auto::GiB,m.commit_known?"":"unknown / ",
++            double(m.commit_free)/hw_auto::GiB,o.kv.c_str());
+     }
+     if (const auto code = cli::prepare_input_options(o)) return *code;
+     basalt::core::qsa_set_kv_int8(o.kv == "int8");
+@@ -471,6 +492,26 @@
+ #else
+             return fatal_start_error("Q4S: SM86 build required");
+ #endif
++        }
++        // A previously validated strict staging family is eligible only
++        // when every existing admission condition holds. Partial manual flag
++        // sets are not completed automatically: explicit controls stay intact.
++        if(hw_auto::eligible(o) && !q4s && o.serve && o.reproducible &&
++           o.resident_cpu_experts && o.resident_pin && !o.diag_fixed_experts &&
++           lay.native && g0.n_embd==2048 && g0.n_ff==512 && g0.n_expert_used==8 &&
++           o.spec<=8 && o.batch<=1 && o.peer_device<1 && !split_mode) {
++            auto& ex=basalt::core::diagnostics().exp;
++            bool automatic=true;
++            for(const char* k:{"sm86_gpu_experts","sm86_device_stage","sm86_iq_stage","sm86_dm_tail"})
++                if(ex.count(k))automatic=false;
++            bool all=automatic;
++            for(int64_t l=0;all && l<g0.n_layers;++l)
++                all=basalt::kernels::sm86_iq_stage_layer(lay,l);
++            if(all) {
++                for(const char* k:{"sm86_gpu_experts","sm86_device_stage","sm86_iq_stage","sm86_dm_tail"})
++                    hw_auto::default_exp(k,1);
++                basalt::log::info("basalt generate","SM86 auto: eligible strict IQ device staging");
++            }
+         }
+         // A3B on Ampere: a single arithmetic backend, regardless of the cache's contents.
+         // Opt in, and refuse layouts for which the bounded host planner cannot guarantee it.
+--- a/src/models/qwen4exp/load/cache_size.cpp
++++ b/src/models/qwen4exp/load/cache_size.cpp
+@@ -10,6 +10,7 @@
+ #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+ #include "window_rows.hpp"
+ #include "context.hpp"
++#include "sm86_auto_runtime.hpp"
+ #include "pin_plan.hpp"
+ #include <chrono>
+ #include <thread>
+@@ -318,6 +319,26 @@
+                 o.expert_cache = (int) s2;
+             }
+         }
++        // Respect explicit cache counts. Only cap an auto cache, after
++        // resident/weight loads, using the current Windows commit headroom.
++        if(hw_auto::eligible(o) && o.expert_cache>0) {
++            const auto m=hw_auto::memory();
++            const uint64_t host_prefill=hw_auto::host_prompt_bytes(
++                o.prefill_auto ? (std::max)(int64_t(8192),(std::min)(o.prefill_auto_max,o.max_context)) : o.prefill_chunk,
++                g.n_embd);
++            const uint64_t host_late=hw_auto::sum(host_prefill,o.prompt_cache>0?
++                uint64_t((std::max)(int64_t(0),o.checkpoint_pool_mib))*hw_auto::MiB:0);
++            const uint64_t budget=hw_auto::cache_budget(m,uint64_t(o.expert_cache)*cache_slot_bytes,
++                basalt::platform::ram_reserve(),host_late,uint64_t((std::max)(int64_t(0),late_b+draft_bind)));
++            const int64_t bounded=int64_t(budget/cache_slot_bytes);
++            if(bounded<o.expert_cache) {
++                basalt::log::info("basalt generate","SM86 auto: commit-aware cache %d -> %lld slots",o.expert_cache,(long long)bounded);
++                if(bounded<min_slots)return fatal_start_error(
++                    "SM86 auto: insufficient commit for minimum cache and host buffers"+
++                    basalt::platform::commit_headroom_note());
++                o.expert_cache=int(bounded);
++            }
++        }
+         if (o.expert_cache == 0) {
+             // what is short, and what makes room: the numbers a small card picks from
+             const int64_t at_reserve = o.vram_reserve_given ? o.vram_reserve_mib
+--- a/compat/q4s/q4s_avx2_dispatch.cpp
++++ b/compat/q4s/q4s_avx2_dispatch.cpp
+@@ -1,6 +1,7 @@
+ // Baseline ISA dispatcher for the pinned Strata AVX2 implementation.
+ #include "q4s_avx2_dispatch.hpp"
+ #include "basalt/kernels/cpu/expert_layout.hpp"
++#include "basalt/core/diag.hpp"
+ #include "q4_moe_cpu.hpp"
+ #include "engine/src/kernels/cpu/q4s_cpu_kern.hpp"
+ #include <algorithm>
+@@ -46,7 +47,9 @@
+ bool q4s_avx2_enabled() {
+     static const bool enabled=[] {
+         const char* e=std::getenv("BASALT_Q4S_AVX2");
+-        return e && std::strcmp(e,"1")==0 && kernels::cpu::cpu_avx2_ok();
++        const bool requested=e?std::strcmp(e,"1")==0:
++            basalt::core::exp_flag("q4s_avx2",0)==1;
++        return requested && kernels::cpu::cpu_avx2_ok();
+     }();
+     return enabled;
+ }
+--- a/src/models/qwen4exp/load/resident_plan.cpp
++++ b/src/models/qwen4exp/load/resident_plan.cpp
+@@ -187,7 +187,9 @@
+             for (size_t i = 0; ok && i < parts.size(); ++i)
+                 ok = basalt::core::CheckpointBytes::allocator_type::reserve(parts[i], cb.keep, &basalt::core::kCheckpointPin);
+         }
+-        if (!ok) return fatal_start_error("out of host memory for the prompt path's and the checkpoints' buffers");
++        if (!ok) return fatal_start_error("out of host memory for the prompt path's and the checkpoints' buffers (chunk "+
++            std::to_string(chunk_max)+", checkpoint pool "+std::to_string(o.checkpoint_pool_mib)+" MiB)"+
++            basalt::platform::commit_headroom_note());
+     }
+     // the GPU cache's last slots are lent to the prompt path (and the elastic KV): their experts are kept in RAM too
+     int64_t lend_from = -1;
+--- /dev/null
++++ b/tests/kernels/cpu/sm86_auto_policy_test.cpp
+@@ -0,0 +1,26 @@
++#include "../../../src/models/qwen4exp/load/sm86_auto_policy.hpp"
++#include <cstdio>
++using namespace basalt::models::qwen4exp::hw_auto;
++int main() {
++    int n=0;
++    auto ck=[&](bool v){++n;if(!v)std::fprintf(stderr,"FAIL case %d\n",n);return v;};
++    bool ok=true;
++    Memory m{22*GiB,32*GiB,24*GiB,true};
++    ok=ck(compact_chunk(m,8*GiB,3*GiB,8192,8192)==1024)&&ok;
++    m.commit_free=17*GiB;
++    ok=ck(compact_chunk(m,8*GiB,3*GiB,8192,8192)==512)&&ok;
++    m.commit_free=12*GiB;
++    ok=ck(compact_chunk(m,8*GiB,3*GiB,8192,8192)==256)&&ok;
++    ok=ck(compact_chunk(m,8*GiB,3*GiB,128,8192)==128)&&ok;
++    ok=ck(compact_chunk(m,8*GiB,3*GiB,8192,128)==128)&&ok;
++    ok=ck(cache_budget(m,9*GiB,3*GiB,2*GiB,1*GiB)==6*GiB)&&ok;
++    m.commit_free=4*GiB;
++    ok=ck(cache_budget(m,9*GiB,3*GiB,2*GiB,1*GiB)==0)&&ok;
++    m.commit_known=false;
++    ok=ck(cache_budget(m,9*GiB,3*GiB,2*GiB,1*GiB)==9*GiB)&&ok;
++    ok=ck(host_prompt_bytes(512,2048)==8*MiB)&&ok;
++    ok=ck(host_prompt_bytes(0,2048)==0)&&ok;
++    ok=ck(sum(UINT64_MAX,1)==UINT64_MAX)&&ok;
++    if(ok)std::printf("SM86_AUTO_POLICY_PASS %d cases\n",n);
++    return ok?0:1;
++}
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -3165,3 +3165,8 @@
+     set_tests_properties(q4s_avx2_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2;q4s")
+   endif()
+ endif()
++
++if(BASALT_CUDA_CC STREQUAL "86" AND TARGET iq_avx2_test)
++  add_executable(sm86_auto_policy_test tests/kernels/cpu/sm86_auto_policy_test.cpp)
++  basalt_cpu_test(NAME sm86_auto_policy_test COMMAND sm86_auto_policy_test)
++endif()

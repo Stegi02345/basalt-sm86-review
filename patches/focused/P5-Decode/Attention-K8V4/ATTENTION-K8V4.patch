@@ -1,0 +1,378 @@
+--- a/src/models/qwen4exp/kernels/native_rope.cu
++++ b/src/models/qwen4exp/kernels/native_rope.cu
+@@ -65,6 +65,69 @@
+     out[start + pair] = a * c - b * s;
+     out[start + pair + n_rot / 2] = a * s + b * c;
+ }
++
++// Strata 84b1e8307f5447a2f4a86113b9dedf1556db9506 native_rope.cu, fused RMSNorm/RoPE (PR-f, stuchapin909).
++template <bool TAB>
++__global__ void norm_rope_kernel(const float* x, int in_stride, const float* __restrict__ gamma, float* out,
++                                 int n_cols, int n_rot, float epsilon, float theta_scale,
++                                 float freq_scale, float corr_low, float corr_high,
++                                 float ext_factor, float mscale, const int* positions,
++                                 const int32_t* mtab, RopeTab rt) {
++    const int tid = threadIdx.x;
++    const int row = blockIdx.x;
++    const float* in_row = x + size_t(row) * in_stride;
++    float* out_row = out + size_t(row) * n_cols;
++    float partial = 0.0f;
++    for (size_t col = tid; col < size_t(n_cols); col += 256) {
++        const float xv = in_row[col];
++        partial += xv * xv;
++    }
++    const int half_rot = n_rot / 2;
++    const float x_tid = tid < n_cols ? in_row[tid] : 0.0f;
++    const float x_hi  = tid < half_rot ? in_row[tid + half_rot] : 0.0f;
++    __shared__ float sums[32];
++#pragma unroll
++    for (int offset = 16; offset; offset >>= 1)
++        partial += __shfl_xor_sync(0xffffffffu, partial, offset, 32);
++    const int lane = tid % 32;
++    if (lane == 0) sums[tid / 32] = partial;
++    __syncthreads();
++    partial = lane < 256 / 32 ? sums[lane] : 0.0f;
++#pragma unroll
++    for (int offset = 16; offset; offset >>= 1)
++        partial += __shfl_xor_sync(0xffffffffu, partial, offset, 32);
++    const float mean = partial / n_cols;
++    const float scale = rsqrtf(mean + epsilon);
++    if (tid >= n_rot && tid < n_cols) {
++        out_row[tid] = (scale * x_tid) * gamma[tid];
++    } else if (tid < half_rot) {
++        const int pair = tid;
++        float a = (scale * x_tid) * gamma[pair];
++        float b = (scale * x_hi) * gamma[pair + half_rot];
++#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
++        asm volatile("mov.f32 %0, %1;" : "=f"(a) : "f"(a));
++        asm volatile("mov.f32 %0, %1;" : "=f"(b) : "f"(b));
++#endif
++        float c, s;
++        if (!(TAB && rope_tab_cs(rt, mrope_pos(mtab, positions[row], pair), pair, c, s))) {
++            const float theta_extrap = mrope_pos(mtab, positions[row], pair) * powf(theta_scale, float(pair));
++            rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
++        }
++        float bs = b * s;
++        float bc = b * c;
++#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
++        asm volatile("mov.f32 %0, %1;" : "=f"(bs) : "f"(bs));
++        asm volatile("mov.f32 %0, %1;" : "=f"(bc) : "f"(bc));
++#endif
++        out_row[pair] = fmaf(a, c, -bs);
++#if defined(__HIP_DEVICE_COMPILE__)
++        // HIP contracts apply's `a * s + b * c` as fma(b, c, a * s); match it (rope_parity check 6)
++        out_row[pair + half_rot] = fmaf(b, c, a * s);
++#else
++        out_row[pair + half_rot] = fmaf(a, s, bc);
++#endif
++    }
++}
+ }
+ // one table per device (a layer split runs the rope kernels on several): set and read for the current device
+ namespace {
+@@ -125,4 +188,39 @@
+     const auto error = cudaGetLastError();
+     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+ }
+-}
++
++void sm86_qsa_norm_rope(const float* x, int in_stride, const float* gamma, float* out,
++                              int rows, int head_dim, int n_rot, float epsilon,
++                              const RopeScaling& scaling, const int* positions, void* stream) {
++    if (!x || !gamma || !out || !positions || !stream || rows < 1 || rows > 65535 ||
++        (head_dim != 128 && head_dim != 256) || in_stride < head_dim || n_rot != 64 ||
++        !std::isfinite(epsilon) || epsilon < 0.0f ||
++        rope_scaling_invalid(scaling) != nullptr ||
++        reinterpret_cast<uintptr_t>(x) % 4 || reinterpret_cast<uintptr_t>(gamma) % 4 ||
++        reinterpret_cast<uintptr_t>(out) % 4 || reinterpret_cast<uintptr_t>(positions) % 4) {
++        throw std::invalid_argument("native_qsa_rms_norm_rope: invalid arguments");
++    }
++    const size_t in_bytes = ((size_t)(rows-1)*in_stride+head_dim)*sizeof(float);
++    const size_t out_bytes = (size_t)rows*head_dim*sizeof(float);
++    const size_t gamma_bytes = (size_t)head_dim*sizeof(float);
++    const size_t pos_bytes = (size_t)rows*sizeof(int);
++    if ((x==out && in_stride!=head_dim) ||
++        (x!=out && overlaps(x,in_bytes,out,out_bytes)) ||
++        overlaps(gamma,gamma_bytes,out,out_bytes) || overlaps(gamma,gamma_bytes,x,in_bytes) ||
++        overlaps(positions,pos_bytes,out,out_bytes) || overlaps(positions,pos_bytes,x,in_bytes))
++        throw std::invalid_argument("SM86 norm/RoPE alias contract");
++    const float theta_scale = powf((float) scaling.freq_base, -2.0f / n_rot);
++    const RopeKernelArgs k = scaling.kernel_args(n_rot);
++    const RopeTab rt = rope_table_for(scaling);
++    if (rt.cos != nullptr)
++        norm_rope_kernel<true><<<unsigned(rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(
++            x, in_stride, gamma, out, head_dim, n_rot, epsilon, theta_scale,
++            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
++    else
++        norm_rope_kernel<false><<<unsigned(rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(
++            x, in_stride, gamma, out, head_dim, n_rot, epsilon, theta_scale,
++            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
++    const auto error = cudaGetLastError();
++    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
++}
++}
+--- a/src/models/qwen4exp/decode/verify/record_qsa.cpp
++++ b/src/models/qwen4exp/decode/verify/record_qsa.cpp
+@@ -25,6 +25,7 @@
+ #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+ 
+ namespace basalt::kernels {
++void sm86_qsa_norm_rope(const float*,int,const float*,float*,int,int,int,float,const RopeScaling&,const int*,void*);
+ void bf16_qsa_quad_sm86(const float*,const uint16_t* const*,float* const*,const int*,int,void*);
+ }
+ 
+@@ -62,7 +63,13 @@
+         else
+             dense_proj(32, w->native_type, w->native_data, v_.xq_, dst, (int) N, (int) (NKV * HD), n, stream);
+     };
++    const bool norm_rope_fused = BASALT_CUDA_CC == 86 && N==2048 && st.kv_hybrid && !v_.batch_rec_ &&
++        basalt::core::exp_flag("sm86_qsa_norm_rope",0)==1 && s.n_rot==64;
+     auto norm_rope = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos) {
++        if(norm_rope_fused && (cols==128 || cols==256)) {
++            sm86_qsa_norm_rope(data,cols,(const float*)norm->data,data,rows,cols,(int)s.n_rot,EPS,rope_scaling(),pos,cs);
++            return;
++        }
+         native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, EPS, cs);
+         native_rope_apply(data, data, rows, cols, (int) s.n_rot, rope_scaling(), pos, cs);
+     };
+@@ -308,12 +315,17 @@
+                                 (int) (IQ * ID), cs);
+         qsa_dec_q_post(q_post_args(), n, s, rope_scaling(), cs);
+     } else if (qb) {
++        if(norm_rope_fused && (HD==128 || HD==256)) {
++            sm86_qsa_norm_rope(v_.qfull_,(int)(2*HD),(const float*)wqn->data,v_.qcur_,
++                               (int)(n*NH),(int)HD,(int)s.n_rot,EPS,rope_scaling(),v_.pos_,cs);
++        } else {
+         if (cudaMemcpy2DAsync(v_.qcur_, (size_t) HD * 4, v_.qfull_, (size_t) HD * 2 * 4,
+                               (size_t) HD * 4, (size_t) (n * NH), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+             err = "verify: the q/gate split failed";
+             return false;
+         }
+         norm_rope(v_.qcur_, wqn, (int) (n * NH), (int) HD, v_.pos_);
++        }
+         if (st.kv_rot) fwht256_inplace_cuda(v_.qcur_, (int64_t) n * NH, cs);   // <Hq, Hk> = <q, k>
+         if(!quad_proj) bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_, IQ * ID,
+                                   N, IQ * ID, n, cs);
+@@ -321,12 +333,17 @@
+     } else {
+     for (int t = 0; t < T; ++t) {
+         float* qc = v_.qcur_ + t * NH * HD;
++        if(norm_rope_fused && (HD==128 || HD==256)) {
++            sm86_qsa_norm_rope(v_.qfull_+t*NH*2*HD,(int)(2*HD),(const float*)wqn->data,qc,
++                               (int)NH,(int)HD,(int)s.n_rot,EPS,rope_scaling(),v_.pos_+t*NH,cs);
++        } else {
+         if (cudaMemcpy2DAsync(qc, (size_t) HD * 4, v_.qfull_ + t * NH * 2 * HD, (size_t) HD * 2 * 4,
+                               (size_t) HD * 4, (size_t) NH, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+             err = "verify: the q/gate split failed";
+             return false;
+         }
+         norm_rope(qc, wqn, (int) NH, (int) HD, v_.pos_ + t * NH);
++        }
+     }
+     if (st.kv_rot) fwht256_inplace_cuda(v_.qcur_, (int64_t) T * NH, cs);   // <Hq, Hk> = <q, k>, one launch for every row
+     for (int t = 0; t < T; ++t) {
+@@ -399,6 +416,7 @@
+         static const bool sm86_hybrid_tc = basalt::core::exp_flag("sm86_k8v4_tc", 0) != 0;
+         const bool took = st.kv_hybrid && sm86_hybrid_tc &&
+             qsa_prompt_attn_batch(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_, s, v_.attn_, n, cs);
++        if(took && qi==0) basalt::log::info("basalt verify","SM86 K8V4 tensor-core attention captured T=%d",n);
+         if (!took)
+             qsa_decode_attn_batch(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_,
+                                   s, v_.attn_scratch_, v_.attn_, n, cs);
+--- a/tests/models/qwen4exp/kernels/rope_parity.cpp
++++ b/tests/models/qwen4exp/kernels/rope_parity.cpp
+@@ -26,6 +26,10 @@
+ // mixes two rotations.
+ #include "basalt/models/qwen4exp/kernels/rope.hpp"
+ #include "basalt/models/qwen4exp/kernels/native_rope.hpp"
++#include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
++namespace basalt::kernels {
++void sm86_qsa_norm_rope(const float*,int,const float*,float*,int,int,int,float,const RopeScaling&,const int*,void*);
++}
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -46,9 +50,79 @@
+     }
+ }
+ 
++
++int norm_rope_check() {
++    using namespace basalt::kernels;
++    cudaStream_t st=nullptr;
++    check(cudaStreamCreateWithFlags(&st,cudaStreamNonBlocking),"norm rope stream");
++    std::mt19937 rng(4242);
++    std::normal_distribution<float> nd(0.f,1.f);
++    int cases=0;
++    for(int hd : {128,256}) for(int rows : {1,16,128}) for(int mode=0;mode<3;++mode) {
++        RopeScaling scaling;
++        scaling.freq_base=1.0e7;
++        if(mode==1){scaling.type=RopeScalingType::Linear;scaling.factor=4.0;}
++        if(mode==2){scaling.type=RopeScalingType::YaRN;scaling.factor=4.0;scaling.ext_factor=1.0;}
++        std::vector<float> x((size_t)rows*hd),strided(x.size()*2),gamma(hd);
++        std::vector<int> pos(rows);
++        for(auto& v:x)v=nd(rng);
++        for(auto& v:gamma)v=.8f+.1f*nd(rng);
++        for(int r=0;r<rows;++r) {
++            pos[r]=r==0?0:131072+r;
++            std::memcpy(strided.data()+(size_t)r*2*hd,x.data()+(size_t)r*hd,hd*4);
++            for(int j=0;j<hd;++j)strided[(size_t)r*2*hd+hd+j]=nd(rng);
++        }
++        float *a=nullptr,*b=nullptr,*c=nullptr,*w=nullptr;int* p=nullptr;
++        check(cudaMalloc((void**)&a,x.size()*4),"reference");
++        check(cudaMalloc((void**)&b,x.size()*4),"output");
++        check(cudaMalloc((void**)&c,strided.size()*4),"strided");
++        check(cudaMalloc((void**)&w,gamma.size()*4),"gamma");
++        check(cudaMalloc((void**)&p,pos.size()*4),"positions");
++        auto upload=[&](void* dst,const void* src,size_t size) {
++            check(cudaMemcpyAsync(dst,src,size,cudaMemcpyHostToDevice,st),"upload");
++        };
++        upload(a,x.data(),x.size()*4);upload(c,strided.data(),strided.size()*4);
++        upload(w,gamma.data(),gamma.size()*4);upload(p,pos.data(),pos.size()*4);
++        check(cudaStreamSynchronize(st),"input ready");
++        native_qsa_rms_norm_weighted(a,w,a,hd,rows,1e-6f,st);
++        native_rope_apply(a,a,rows,hd,64,scaling,p,st);
++        check(cudaStreamSynchronize(st),"reference complete");
++        std::vector<float> want(x.size()),got(x.size());
++        check(cudaMemcpy(want.data(),a,x.size()*4,cudaMemcpyDeviceToHost),"download ref");
++        auto equal=[&] {
++            check(cudaStreamSynchronize(st),"fused complete");
++            check(cudaMemcpy(got.data(),b,x.size()*4,cudaMemcpyDeviceToHost),"download fused");
++            for(size_t j=0;j<got.size();++j)if(!std::isfinite(got[j]) || std::memcmp(&got[j],&want[j],4)!=0) {
++                std::printf("NORM ROPE DIFF hd=%d rows=%d scale=%d index=%zu ref=%g got=%g\n",hd,rows,mode,j,want[j],got[j]);return false;
++            }
++            return true;
++        };
++        for(int stride : {hd,2*hd}) {
++            auto reset=[&] {upload(b,x.data(),x.size()*4);check(cudaStreamSynchronize(st),"reset");};
++            auto launch=[&] {sm86_qsa_norm_rope(stride==hd?b:c,stride,w,b,rows,hd,64,1e-6f,scaling,p,st);};
++            reset();launch();if(!equal())return 1;
++            cudaGraph_t graph=nullptr;cudaGraphExec_t exec=nullptr;
++            check(cudaStreamBeginCapture(st,cudaStreamCaptureModeThreadLocal),"capture");
++            launch();
++            check(cudaStreamEndCapture(st,&graph),"end capture");
++            size_t nodes=0;check(cudaGraphGetNodes(graph,nullptr,&nodes),"nodes");
++            if(nodes!=1)return 1;
++            check(cudaGraphInstantiateWithFlags(&exec,graph,0),"instantiate");
++            for(int r=0;r<2;++r){reset();check(cudaGraphLaunch(exec,st),"replay");if(!equal())return 1;}
++            check(cudaGraphExecDestroy(exec),"destroy exec");check(cudaGraphDestroy(graph),"destroy graph");
++            ++cases;std::printf("NORM ROPE BITWISE hd=%d rows=%d scale=%d stride=%d\n",hd,rows,mode,stride);
++        }
++        cudaFree(a);cudaFree(b);cudaFree(c);cudaFree(w);cudaFree(p);
++    }
++    cudaStreamDestroy(st);
++    std::printf("NORM ROPE CASES %d/36\n",cases);
++    return cases==36?0:1;
++}
++
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
++    if(argc==2 && std::string(argv[1])=="--norm-rope") {setvbuf(stdout,nullptr,_IONBF,0);return norm_rope_check();}
+     bool selftest = false;
+     for (int i = 1; i < argc; ++i) {
+         if (std::string(argv[i]) == "--selftest") selftest = true;
+--- a/tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp
++++ b/tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp
+@@ -28,6 +28,7 @@
+ #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+ #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+ #include "nvfp4_oracle.hpp"
++#include "basalt/models/qwen4exp/shape.hpp"
+ 
+ #include <cuda_fp16.h>
+ #include <cuda_runtime.h>
+@@ -69,7 +70,7 @@
+ 
+ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
+     // fmt 1 int8, 0 fp16, 2 q4_0, 3 NVFP4
+-    if (fmt == 2 || fmt == 3) {   // Q4_0 and NVFP4 KV need int8 tensor cores: without them the dispatcher keeps the old kernel
++    if (fmt == 2 || fmt == 3 || fmt == 4) {   // Q4_0 and NVFP4 KV need int8 tensor cores: without them the dispatcher keeps the old kernel
+         int dev = 0, major = 0;
+         ck(cudaGetDevice(&dev), "device");
+         ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc");
+@@ -80,7 +81,8 @@
+             return 0;
+         }
+     }
+-    const k::QsaShapes s = k::qsa_real_shapes();
++    k::QsaShapes s = k::qsa_real_shapes();
++    if(fmt==4) s.n_head=16;
+     const int64_t HD = s.head_dim, NKV = s.n_head_kv, NH = s.n_head, PS = s.page_size;
+     const int64_t pages = (ctx + PS - 1) / PS, rows = pages * NKV * PS;
+     std::mt19937 rng(1234 + fmt);
+@@ -93,7 +95,7 @@
+     std::vector<uint8_t> k4, v4;   // q4_0 / NVFP4: 8 blocks of 18 bytes per row (kv_q4.hpp)
+     std::vector<k::block_q4_0> kf4, vf4;   // NVFP4: the same slots holding valid blocks (nvfp4_oracle.hpp)
+     constexpr int64_t B4 = 18, ROW4 = 8 * B4;
+-    if (fmt == 2 || fmt == 3) {
++    if (fmt == 2 || fmt == 3 || fmt == 4) {
+         std::uniform_int_distribution<int> byte(0, 255);
+         // the scales as a q4_0 pool holds them: signed (ggml's d = max / -8) and spread over two decades, so a chunk's
+         // cells mix signs and magnitudes (a positive-only bound on them overflowed FP16 on real K/V)
+@@ -116,6 +118,11 @@
+                 std::memcpy(pool->data() + b * B4, &d, 2);
+                 for (int j = 0; j < 16; ++j) (*pool)[b * B4 + 2 + j] = (uint8_t) byte(rng);
+             }
++        if(fmt==4) {
++            kq.resize(rows*HD);ks.resize(rows*4);
++            for(auto& x:kq)x=(int8_t)code(rng);
++            for(auto& x:ks)x=f2h(sc(rng));
++        }
+     } else if (fmt == 1) {
+         kq.resize(rows * HD); vq.resize(rows * HD); ks.resize(rows * 4); vs.resize(rows * 4);
+         for (auto& x : kq) x = (int8_t) code(rng);
+@@ -168,7 +175,8 @@
+         std::copy(v.begin(), v.end(), sel);
+     }
+     k::QsaAttnPools pl;
+-    if (fmt == 2) { pl.k_q4 = up(k4); pl.v_q4 = up(v4); }
++    if (fmt == 4) { pl.k_q=up(kq);pl.k_scale=up(ks);pl.v_q4=up(v4); }
++    else if (fmt == 2) { pl.k_q4 = up(k4); pl.v_q4 = up(v4); }
+     else if (fmt == 3) {
+         pl.k_q4 = reinterpret_cast<uint8_t*>(up(kf4));
+         pl.v_q4 = reinterpret_cast<uint8_t*>(up(vf4));
+@@ -238,7 +246,7 @@
+                 for (int64_t d = 0; d < HD; ++d) {
+                     const double kv = fmt == 3 ? f4v(kf4, row, d)
+                                       : fmt == 2 ? q4v(k4, row, d)
+-                                      : fmt == 1 ? (double) kq[row * HD + d] * h2f(ks[row * 4 + d / 64]) : h2f(kh[row * HD + d]);
++                                      : (fmt == 1 || fmt == 4) ? (double) kq[row * HD + d] * h2f(ks[row * 4 + d / 64]) : h2f(kh[row * HD + d]);
+                     a += (double) q[(i * NH + h) * HD + d] * kv;
+                 }
+                 sco[c] = a / 16.0;
+@@ -251,7 +259,7 @@
+                 for (int64_t c = 0; c < w; ++c) {
+                     const int64_t cell = sel[c], row = ((int64_t) table[cell / PS] * NKV + kvh) * PS + cell % PS;
+                     const double vv = fmt == 3 ? f4v(vf4, row, d)
+-                                      : fmt == 2 ? q4v(v4, row, d)
++                                      : (fmt == 2 || fmt == 4) ? q4v(v4, row, d)
+                                       : fmt == 1 ? (double) vq[row * HD + d] * h2f(vs[row * 4 + d / 64]) : h2f(vh[row * HD + d]);
+                     a += sco[c] * vv;
+                 }
+@@ -390,7 +398,7 @@
+     const bool ok2 = (tc_bounds ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same && gate_same;
+     const bool okf = bad_new == 0 && bad_old == 0;   // every output sample must be finite to mean anything
+     const uint64_t hash = fnv1a(nw.data(), nw.size() * sizeof(float));
+-    const char* name = fmt == 3 ? "nvfp4" : fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16";
++    const char* name = fmt == 4 ? "k8v4-a3b" : fmt == 3 ? "nvfp4" : fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16";
+     std::printf("%s %s ctx %lld, %lld queries: vs FP64 old %.3g new %.3g (output scale %.3g); new vs old %.3g (%.2g of "
+                 "scale); batch-independent %s; %.3f -> %.3f ms per chunk (%.2fx) hash 0x%016llx%s\n",
+                 ok1 && ok2 && okf ? "PASS" : "FAIL", name,
+@@ -416,6 +424,16 @@
+         std::printf("no CUDA device: skipped\n");
+         return 77;
+     }
++    if(argc==2 && std::strcmp(argv[1],"--k8v4-a3b")==0) {
++        setvbuf(stdout,nullptr,_IONBF,0);
++        using namespace basalt::models::qwen4exp;
++        active_shape_index_ref()=kA3bShape;
++        int fails=0;
++        for(int64_t ctx : {512,8192,32768})
++            for(int64_t n : {1,4,8}) fails+=run(4,ctx,n,3);
++        std::printf("K8V4 A3B FAILURES: %d/9\n",fails);
++        return fails?1:0;
++    }
+     const int64_t ctx = argc > 1 ? std::atoll(argv[1]) : 32768;
+     const int64_t nq = argc > 2 ? std::atoll(argv[2]) : 2048;
+     const int reps = argc > 3 ? std::atoi(argv[3]) : 5;

@@ -1,0 +1,38 @@
+--- a/src/models/qwen4exp/serve/solo.cpp
++++ b/src/models/qwen4exp/serve/solo.cpp
+@@ -319,6 +319,14 @@
+     const bool flushed = ver.commit_flush(ce);
+     if (solo_hook_ != nullptr) (*solo_hook_)();
+     if (!flushed) return {Status::Error, ce};
++    // The commit has advanced the bound slot's history. Only the anchor is certain
++    // before the draft completes; verify checks the keys and appends the chosen tail.
++    auto* state = solo_bound_ ? solo_bound_ : &ss;
++    if (state->ple.ready() && state->ple.table && state->ple.table->mode() == basalt::kernels::PleIo::Direct) {
++        uint32_t rows[basalt::kernels::PLE_N_HEADS];
++        basalt::kernels::ngram_rows(&anchor, state->ple_prev, 1, state->ple.consts, rows);
++        state->ple.table->prefetch_batch(rows, 1);
++    }
+     solo_n_ = dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax);
+     Host::mark(Host::kDraftWait);
+     if (draw_ptr != nullptr) {
+--- a/tests/ngram/ple_reader_test.cpp
++++ b/tests/ngram/ple_reader_test.cpp
+@@ -577,6 +577,18 @@
+             direct.prefetch_batch(rows.data(), T);
+             CHECK(direct.gather_batch(rows.data(), T, got.data(), err), "gather_batch: %s", err.c_str());
+             same(rows, T, got, "window");
++            // A block draft starts only the anchor. Verify can extend it or arrive with different history.
++            for (bool changed : {false, true}) {
++                rows = rows_of(T);
++                direct.prefetch_batch(rows.data(), 1);
++                if (changed) {
++                    auto& last = rows[k::PLE_N_HEADS - 1];
++                    last = (last + 1) % N;
++                }
++                direct.prefetch_batch(rows.data(), T);
++                CHECK(direct.gather_batch(rows.data(), T, got.data(), err), "anchor gather: %s", err.c_str());
++                same(rows, T, got, changed ? "changed anchor" : "window after anchor");
++            }
+             // the first tokens already prefetched one by one
+             rows = rows_of(T);
+             const size_t pre = (T + 1) / 2;

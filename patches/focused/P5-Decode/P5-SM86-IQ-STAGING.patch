@@ -1,0 +1,136 @@
+--- /dev/null
++++ b/include/basalt/models/qwen4exp/decode/sm86_iq_stage.hpp
+@@ -0,0 +1,46 @@
++#pragma once
++// SM86 grouped device staging: narrowly scoped to the audited GSQ-RCO target formats.
++// This is NOT admission to the persistent/peer/glue DM_PAIRS kernels.
++#include "basalt/kernels/iq_kernels.hpp"
++#include "basalt/kernels/cpu/expert_layout.hpp"
++
++namespace basalt::kernels {
++inline bool sm86_iq_stage_pair(int gu, int down) noexcept {
++    switch (gu * 100 + down) {
++        case 16 * 100 + 17: return true;
++        case 16 * 100 + 21: return true;
++        case 16 * 100 + 22: return true;
++        case 17 * 100 + 17: return true;
++        case 17 * 100 + 18: return true;
++        case 17 * 100 + 21: return true;
++        case 17 * 100 + 22: return true;
++        case 18 * 100 + 18: return true;
++        case 18 * 100 + 21: return true;
++        case 19 * 100 + 16: return true;
++        case 19 * 100 + 22: return true;
++        case 21 * 100 + 17: return true;
++        case 21 * 100 + 18: return true;
++        case 21 * 100 + 21: return true;
++        case 21 * 100 + 22: return true;
++        case 22 * 100 + 18: return true;
++        case 22 * 100 + 21: return true;
++        case 22 * 100 + 22: return true;
++        case 29 * 100 + 16: return true;
++        case 29 * 100 + 17: return true;
++        case 29 * 100 + 22: return true;
++        default: return false;
++    }
++}
++inline bool sm86_iq_stage_layer(const cpu::ExpertLayout& lay, int64_t l) {
++    if (!lay.native || l < 0 || (size_t) l >= lay.fmt.size() || lay.has_per_expert(l)) return false;
++    const auto& f = lay.fmt[(size_t) l];
++    if (f.n_embd != 2048 || f.n_ff != 512 || f.up_type != f.gu_type ||
++        f.gu_act == cpu::kNativeActF32 || !sm86_iq_stage_pair(f.gu_type, f.d_type) ||
++        !native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)) return false;
++    const auto L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
++    // The device kernel must consume exactly the native packed layout, with only outer slot padding permitted.
++    return f.gu_row == L.gu_row && f.up_row == L.up_row && f.d_row == L.d_row &&
++           f.up_off == L.up_off && f.down_off == L.down_off && f.bytes == L.bytes &&
++           lay.blob_bytes(l) >= L.bytes && lay.blob_bytes(l) % 16 == 0;
++}
++} // namespace basalt::kernels
+--- a/src/models/qwen4exp/load/engine_run.cpp
++++ b/src/models/qwen4exp/load/engine_run.cpp
+@@ -10,6 +10,7 @@
+ #include "basalt/core/prompt_stage.hpp"
+ #include "basalt/core/shipped_profiles.hpp"
+ #include "basalt/kernels/cpu/exl3_cpu.hpp"
++#include "basalt/models/qwen4exp/decode/sm86_iq_stage.hpp"
+ #include "basalt/kernels/exl3_kernels.hpp"
+ #include "basalt/models/qwen4exp/shared_names.hpp"
+ #include "basalt/platform/compiler.hpp"
+@@ -363,6 +364,9 @@
+         // Opt in, and refuse layouts for which the bounded host planner cannot guarantee it.
+         const double stable_gpu = basalt::core::exp_flag("sm86_gpu_experts", 0);
+         const double device_stage = basalt::core::exp_flag("sm86_device_stage", 0);
++        const double iq_stage = basalt::core::exp_flag("sm86_iq_stage", 0);
++        if (iq_stage != 0 && (iq_stage != 1 || device_stage != 1 || stable_gpu != 1))
++            return fatal_start_error("sm86_iq_stage: needs strict device staging mode 1");
+         if (device_stage != 0 && (device_stage != 1 || stable_gpu != 1 ||
+             basalt::core::exp_flag("sm86_dm_tail", 0) != 1))
+             return fatal_start_error("sm86_device_stage: needs strict GPU experts and device tail mode 1");
+@@ -376,9 +380,10 @@
+                 return fatal_start_error("sm86_gpu_experts: needs reproducible single-slot A3B SM86, pinned resident experts, spec <= 8 and compatible expert planner");
+             for (int64_t l = 0; l < g0.n_layers; ++l) {
+                 const auto& f = lay.fmt[(size_t) l];
+-                if (lay.has_per_expert(l) || f.up_type != f.gu_type ||
+-                    (f.gu_type != 23 && f.gu_type != 12) || f.d_type != 12 ||
+-                    lay.blob_bytes(l) % 16 != 0)
++                const bool legacy = !lay.has_per_expert(l) && f.up_type == f.gu_type &&
++                    (f.gu_type == 23 || f.gu_type == 12) && f.d_type == 12 && lay.blob_bytes(l) % 16 == 0;
++                const bool iq_grouped = iq_stage == 1 && basalt::kernels::sm86_iq_stage_layer(lay, l);
++                if (!legacy && !iq_grouped)
+                     return fatal_start_error("sm86_gpu_experts: unsupported expert format");
+             }
+ #else
+--- a/src/models/qwen4exp/decode/verify/expert_resources.cpp
++++ b/src/models/qwen4exp/decode/verify/expert_resources.cpp
+@@ -11,6 +11,7 @@
+ #include "basalt/platform/compiler.hpp"
+ #include "basalt/core/peer_experts.hpp"
+ #include "basalt/kernels/iq_kernels.hpp"
++#include "basalt/models/qwen4exp/decode/sm86_iq_stage.hpp"
+ #include "basalt/kernels/cpu/expert_layout.hpp"
+ #include "basalt/models/qwen4exp/geometry.hpp"
+ #include "basalt/kernels/cpu/pool.hpp"
+@@ -75,18 +76,22 @@
+     const bool sm86_new_pair = std::any_of(lay.fmt.begin(), lay.fmt.end(), [](const auto& f) {
+         return (f.gu_type == 23 || f.gu_type == 12) && f.up_type == f.gu_type && f.d_type == 12;
+     });
+-    const bool sm86_a3b_pair = lay.native && !lay.fmt.empty() &&
+-        std::all_of(lay.fmt.begin(), lay.fmt.end(), [](const auto& f) {
+-            return (f.gu_type == 23 || f.gu_type == 12) && f.up_type == f.gu_type &&
+-                   f.d_type == 12 && f.n_embd == 2048 && f.n_ff == 512 &&
+-                   f.gu_act != basalt::kernels::cpu::kNativeActF32;
+-        });
++    const bool iq_grouped = basalt::core::exp_flag("sm86_iq_stage", 0) == 1 &&
++        basalt::core::exp_flag("sm86_device_stage", 0) == 1 && sm86_tail == 1 && !peers && !split;
++    bool sm86_a3b_pair = lay.native && !lay.fmt.empty();
++    for (size_t l = 0; sm86_a3b_pair && l < lay.fmt.size(); ++l) {
++        const auto& f = lay.fmt[l];
++        const bool legacy = (f.gu_type == 23 || f.gu_type == 12) && f.up_type == f.gu_type &&
++            f.d_type == 12 && f.n_embd == 2048 && f.n_ff == 512 &&
++            f.gu_act != basalt::kernels::cpu::kNativeActF32;
++        sm86_a3b_pair = legacy || (iq_grouped && basalt::kernels::sm86_iq_stage_layer(lay, (int64_t) l));
++    }
+     if (sm86_tail != 0 && (sm86_tail != 1 && sm86_tail != 2)) {
+         err = "SM86 MoE experimental tail: use mode 0, 1 or 2";
+         return false;
+     }
+     if (sm86_tail != 0 && (!sm86_a3b_pair || peers || split)) {
+-        err = "SM86 MoE experimental tail: needs single-GPU A3B IQ4_XS/Q4_K or Q4_K/Q4_K";
++        err = "SM86 MoE experimental tail: needs a supported single-GPU A3B grouped format";
+         return false;
+     }
+ #endif
+@@ -103,7 +108,11 @@
+     else if ((int64_t) std::min(max_t_, rows) * ss_->k > kDmCap) why = "the window is too large";   // (a batch window of more rows than a segment runs the host-planned tail)
+     for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l) {
+         const auto& f = lay.fmt[(size_t) l];
+-        if (!dec_moe_layer_ok(f, peers || split)) why = "an expert format the kernels do not cover";
++        bool grouped_ok = false;
++#if BASALT_CUDA_CC == 86
++        grouped_ok = iq_grouped && basalt::kernels::sm86_iq_stage_layer(lay, l);
++#endif
++        if (!grouped_ok && !dec_moe_layer_ok(f, peers || split)) why = "an expert format the kernels do not cover";
+         // a split stage with no peer keeps the 640-wide tail: its slot table covers its own cache. NVFP4 2048 x 512
+         // joins when a peer card is present.
+         else if (split && !peers && f.n_ff != 640) why = "an expert format the kernels do not cover";

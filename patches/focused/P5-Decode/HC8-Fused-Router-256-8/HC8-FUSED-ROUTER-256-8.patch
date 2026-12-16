@@ -1,0 +1,468 @@
+--- a/src/models/qwen4exp/kernels/hc8_gr.cu
++++ b/src/models/qwen4exp/kernels/hc8_gr.cu
+@@ -16,6 +16,9 @@
+ 
+ #include <cstdio>
+ #include <cstdlib>
++#include <cfloat>
++#include <stdexcept>
++#include <string>
+ #include "basalt/log.hpp"
+ 
+ namespace basalt::kernels {
+@@ -534,9 +537,164 @@
+ template <int TT>
+ __global__ void __launch_bounds__(UP_THREADS) hc8_up_kernel(Hc8Gr p) { hc8_up<TT>(p, blockIdx.x); }
+ 
++
++#if BASALT_CUDA_CC == 86
++// A3B cooperative HC-up + router. The existing HC down is a normal launch.
++// All cooperative CTAs are resident; no unscheduled-CTA polling or global spin counter.
++// Router arithmetic follows native_bf16.cu MMVF and native_router.cu route_row
++// (both adapted from llama.cpp, MIT; retain the original sources' attribution).
++__device__ __forceinline__ float hr_add(float a,float b) {
++    float x; asm("add.rn.ftz.f32 %0,%1,%2;" : "=f"(x) : "f"(a),"f"(b)); return x;
++}
++__device__ __forceinline__ float hr_mul(float a,float b) {
++    float x; asm("mul.rn.ftz.f32 %0,%1,%2;" : "=f"(x) : "f"(a),"f"(b)); return x;
++}
++__device__ __forceinline__ float hr_sub(float a,float b) {
++    float x; asm("sub.rn.ftz.f32 %0,%1,%2;" : "=f"(x) : "f"(a),"f"(b)); return x;
++}
++__device__ __forceinline__ float hr_fma(float a,float b,float c) {
++    float x; asm("fma.rn.ftz.f32 %0,%1,%2,%3;" : "=f"(x) : "f"(a),"f"(b),"f"(c)); return x;
++}
++__device__ __forceinline__ float hr_rcp(float a) {
++    float x; asm("rcp.approx.ftz.f32 %0,%1;" : "=f"(x) : "f"(a)); return x;
++}
++__device__ __forceinline__ float hr_sum(float v) {
++#pragma unroll
++    for(int m=16;m;m>>=1) v=hr_add(v,__shfl_xor_sync(0xffffffffu,v,m,32));
++    return v;
++}
++__device__ __forceinline__ float hr_max(float v) {
++#pragma unroll
++    for(int m=16;m;m>>=1) v=fmaxf(v,__shfl_xor_sync(0xffffffffu,v,m,32));
++    return v;
++}
++__device__ void hr_top8(const float* logits,int32_t* ids,float* weights,bool norm) {
++    const int lane=threadIdx.x&31;
++    float values[8];
++#pragma unroll
++    for(int i=0;i<8;++i) values[i]=logits[lane+i*32];
++    __syncwarp();
++    float maximum=-INFINITY;
++#pragma unroll
++    for(int i=0;i<8;++i) maximum=fmaxf(maximum,values[i]);
++    maximum=hr_max(maximum);
++    float sum=0.f;
++#pragma unroll
++    for(int i=0;i<8;++i) {
++        values[i]=__expf(hr_sub(values[i],maximum));
++        sum=hr_add(sum,values[i]);
++    }
++    const float reciprocal=hr_rcp(hr_sum(sum));
++#pragma unroll
++    for(int i=0;i<8;++i) {
++        values[i]=hr_mul(values[i],reciprocal);
++        if(__isnanf(values[i])) values[i]=-FLT_MAX;
++    }
++    float selected=0.f, selected_sum=0.f;
++    for(int rank=0;rank<8;++rank) {
++        float best=values[0]; int expert=lane;
++#pragma unroll
++        for(int i=1;i<8;++i) if(values[i]>best) {best=values[i]; expert=lane+i*32;}
++#pragma unroll
++        for(int m=16;m;m>>=1) {
++            const float other=__shfl_xor_sync(0xffffffffu,best,m,32);
++            const int other_id=__shfl_xor_sync(0xffffffffu,expert,m,32);
++            if(other>best || (other==best && other_id<expert)) {best=other;expert=other_id;}
++        }
++        if((expert&31)==lane) {
++            values[expert/32]=-INFINITY;ids[rank]=expert;
++            selected_sum=hr_add(selected_sum,best);
++        }
++        if(rank==lane) selected=best;
++    }
++    const float inv=hr_rcp(fmaxf(hr_sum(selected_sum),6.103515625e-5f));
++    if(lane<8) weights[lane]=norm?hr_mul(selected,inv):selected;
++}
++template<int TT>
++__global__ void __launch_bounds__(UP_THREADS,1)
++hc8_up_route_a3b_kernel(Hc8Gr p,const uint16_t* router,float* logits,int32_t* ids,float* weights,
++                        bool norm,const uint16_t* gate,float* gate_out) {
++    namespace cg=cooperative_groups;
++    cg::grid_group grid=cg::this_grid();
++    // Identical HC-up tiles, with a CTA processing more than one tile if needed.
++    for(int blk=blockIdx.x;blk<256;blk+=gridDim.x) {
++        hc8_up<TT>(p,blk);
++        __syncthreads(); // shared lo storage may be reused by the next tile
++    }
++    grid.sync();
++    // MMVF's 256 threads: four input pairs per lane for N=2048.
++    // The XOR warp tree followed by the same tree over eight warp partials
++    // is equivalent to the reference's scatter; no cross-CTA reduction.
++    __shared__ float part[TT][32];
++    const int tid=threadIdx.x,lane=tid&31,warp=tid>>5;
++    for(int row=blockIdx.x;row<256+(gate!=nullptr);row+=gridDim.x) {
++        const uint16_t* wr=row<256?router+(size_t)row*2048:gate;
++        float acc[TT]={};
++        for(int pair=tid;pair<1024;pair+=256) {
++            const uint32_t w=reinterpret_cast<const uint32_t*>(wr)[pair];
++            const float a=__uint_as_float((w&65535u)<<16),b=__uint_as_float(w&0xffff0000u);
++#pragma unroll
++            for(int t=0;t<TT;++t) {
++                const float2 in=reinterpret_cast<const float2*>(p.mixed[t])[pair];
++                acc[t]=hr_fma(a,in.x,acc[t]);acc[t]=hr_fma(b,in.y,acc[t]);
++            }
++        }
++        if(tid<32)
++#pragma unroll
++            for(int t=0;t<TT;++t) part[t][tid]=0.f;
++        __syncthreads();
++#pragma unroll
++        for(int t=0;t<TT;++t) {
++            const float v=hr_sum(acc[t]);
++            if(lane==0) part[t][warp]=v;
++        }
++        __syncthreads();
++        if(tid<32) {
++#pragma unroll
++            for(int t=0;t<TT;++t) {
++                const float v=hr_sum(part[t][tid]);
++                if(tid==0) {
++                    if(row<256) logits[(size_t)t*256+row]=v;
++                    else gate_out[t]=v;
++                }
++            }
++        }
++        __syncthreads();
++    }
++    grid.sync();
++    if(blockIdx.x<TT && tid<32) {
++        const int t=blockIdx.x;
++        hr_top8(logits+(size_t)t*256,ids+(size_t)t*8,weights+(size_t)t*8,norm);
++    }
++}
++template<int TT>
++bool hc8_launch_route_a3b(Hc8Gr p,const uint16_t* router,float* logits,int32_t* ids,float* weights,
++                         bool norm,const uint16_t* gate,float* gate_out,cudaStream_t st) {
++    int dev=0,coop=0,sms=0,active=0;
++    if(cudaGetDevice(&dev)!=cudaSuccess ||
++       cudaDeviceGetAttribute(&coop,cudaDevAttrCooperativeLaunch,dev)!=cudaSuccess || !coop ||
++       cudaDeviceGetAttribute(&sms,cudaDevAttrMultiProcessorCount,dev)!=cudaSuccess ||
++       cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active,hc8_up_route_a3b_kernel<TT>,UP_THREADS,0)!=cudaSuccess ||
++       active<1 || sms<1) return false; // no work enqueued
++    const int blocks=min(256,active*sms);
++    if(blocks<TT) return false;
++    const char* e=std::getenv("BASALT_SM86_HC8_PAIR_DOWN");
++    const bool paired=e && e[0]=='1' && e[1]=='\0';
++    const dim3 down_grid(1,(unsigned)((p.lr+p.ninj+DOWN_ROWS-1)/DOWN_ROWS));
++    if(paired) hc8_down_pair_kernel<TT><<<down_grid,2*DOWN_THREADS,0,st>>>(p);
++    else hc8_down_kernel<TT><<<down_grid,DOWN_THREADS,0,st>>>(p);
++    cudaError_t ec=cudaGetLastError();
++    if(ec!=cudaSuccess) throw std::runtime_error(std::string("HC8 route down: ")+cudaGetErrorString(ec));
++    void* args[]={&p,&router,&logits,&ids,&weights,&norm,&gate,&gate_out};
++    ec=cudaLaunchCooperativeKernel((const void*)hc8_up_route_a3b_kernel<TT>,dim3(blocks),dim3(UP_THREADS),args,0,st);
++    if(ec!=cudaSuccess) throw std::runtime_error(std::string("HC8 cooperative router launch: ")+cudaGetErrorString(ec));
++    return true;
++}
++#endif
++
+ }  // namespace
+ 
+-bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t hc, void* stream) {
++static bool hc8_prepare(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t hc, Hc8Gr& p) {
+     if (!hc8_enabled() || n_tok < 1 || a == nullptr) return false;
+     Hc8View vd, vu, vi;
+     if (!hc8_view(a[0].w_down, vd)) return false;
+@@ -556,7 +714,7 @@
+                      (long long) n_embd, (long long) hc, vd.rows);
+         std::exit(1);
+     }
+-    Hc8Gr p{};
++    p = Hc8Gr{};
+     for (int t = 0; t < n_tok; ++t) {
+         const FusedGrArgs& x = a[t];
+         if (!x.R || !x.w_norm || !x.lo || !x.rs || !x.mixed || (inj && !x.inject_out) || x.apply != a[0].apply ||
+@@ -574,6 +732,12 @@
+     if (inj) { p.qi = vi.q; p.si = vi.s; p.si_row = vi.srow; }
+     p.T = n_tok; p.n = (int) n_embd; p.hc = (int) hc; p.lr = vd.rows; p.ninj = inj ? (int) hc : 0;
+     p.apply = a[0].apply; p.eps = a[0].eps;
++    return true;
++}
++
++bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t hc, void* stream) {
++    Hc8Gr p{};
++    if (!hc8_prepare(a, n_tok, n_embd, hc, p)) return false;
+     cudaStream_t st = (cudaStream_t) stream;
+     const unsigned rows = (unsigned) ((p.lr + p.ninj + DOWN_ROWS - 1) / DOWN_ROWS);
+     const unsigned cols = (unsigned) ((n_embd + UP_THREADS / 32 - 1) / (UP_THREADS / 32));
+@@ -616,4 +780,29 @@
+     return true;
+ }
+ 
++
++// Internal entry point. False is permitted only before any enqueue.
++// Restrict to A3B, one tile of 1..8 tokens, native BF16 256/8 routing.
++bool hc8_gr_route_a3b(const FusedGrArgs* a,int n_tok,const uint16_t* router,float* logits,
++                       int32_t* ids,float* weights,bool norm,const uint16_t* gate,float* gate_out,void* stream) {
++#if BASALT_CUDA_CC == 86
++    if(!a || n_tok<1 || n_tok>8 || !router || !logits || !ids || !weights || !stream ||
++       (reinterpret_cast<uintptr_t>(router)&3u) || (gate && (!gate_out || (reinterpret_cast<uintptr_t>(gate)&3u)))) return false;
++    Hc8Gr p{};
++    if(!hc8_prepare(a,n_tok,2048,4,p) || p.lr!=256) return false;
++    for(int t=0;t<n_tok;++t) if(reinterpret_cast<uintptr_t>(p.mixed[t])&7u) return false;
++    auto st=(cudaStream_t)stream;
++#define HR_LAUNCH(T) case T: return hc8_launch_route_a3b<T>(p,router,logits,ids,weights,norm,gate,gate_out,st)
++    switch(n_tok) {
++        HR_LAUNCH(1);HR_LAUNCH(2);HR_LAUNCH(3);HR_LAUNCH(4);
++        HR_LAUNCH(5);HR_LAUNCH(6);HR_LAUNCH(7);HR_LAUNCH(8);
++        default: return false;
++    }
++#undef HR_LAUNCH
++#else
++    (void)a;(void)n_tok;(void)router;(void)logits;(void)ids;(void)weights;(void)norm;(void)gate;(void)gate_out;(void)stream;
++    return false;
++#endif
++}
++
+ }  // namespace basalt::kernels
+--- a/src/models/qwen4exp/decode/verify/record_layer.cpp
++++ b/src/models/qwen4exp/decode/verify/record_layer.cpp
+@@ -33,6 +33,10 @@
+ #include <exception>
+ #include <string>
+ 
++namespace basalt::kernels {
++bool hc8_gr_route_a3b(const FusedGrArgs*,int,const uint16_t*,float*,int32_t*,float*,bool,const uint16_t*,float*,void*);
++}
++
+ namespace basalt::core {
+ using namespace verify_detail;
+ 
+@@ -116,7 +120,7 @@
+         }
+         pending = false;
+     }
+-    auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
++    auto gr_args = [&](int half, bool apply, float* inj_prev, float* inj_out) {
+         std::vector<FusedGrArgs> fa((size_t) std::max(T, 1));   // a window may be wider than one read's tile
+         for (int t = 0; t < T; ++t) {
+             FusedGrArgs& a = fa[t];
+@@ -127,6 +131,10 @@
+             a.eps = EPS; a.lo = v_.lo_ + t * g.hc_lr; a.rs = v_.rs_ + t * HC;
+             a.inject_out = inj_out + t * HC; a.mixed = v_.mixed_ + t * N;
+         }
++        return fa;
++    };
++    auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
++        auto fa=gr_args(half,apply,inj_prev,inj_out);
+         fused_gr_read_multi(fa.data(), n, v_.xn_, cs, v_.prof_on_ ? v_.prof_ : nullptr,
+                             (int) (l * kProfPer + (half == 0 ? 27 : 30)));
+     };
+@@ -319,6 +327,7 @@
+     if (ple_side && l == 0 && !ple_fork()) return false;   // after layer 0's middle: no mid chain before layer 1's join
+     stamp(l, 16);
+     bool routed = false;   // the fused read ran the router too
++    bool hc8_route_pair = false;
+     const bool sh_fork = !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr &&
+                          v_.ev_join_ != nullptr;
+     cudaStream_t sh_stream = sh_fork ? (v_.sh_hi_ != nullptr ? v_.sh_hi_ : v_.sh_cs_) : cs;
+@@ -336,6 +345,13 @@
+     // the read's router items also dot the shared expert's gate input and write its q8_1 rows: its side branch is
+     // its three projections (gate and up side by side), and post's combine applies the gate
+     const WeightRef* w_gi = v.get("ffn_gate_inp_shexp.weight");
++    const WeightRef* w_sg = v.get("ffn_gate_shexp.weight");
++    const WeightRef* w_su = v.get("ffn_up_shexp.weight");
++    const WeightRef* w_sd = v.get("ffn_down_shexp.weight");
++    const bool shared_pair_eligible = w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 &&
++                         ((uintptr_t) w_gi->data & 3u) == 0 && w_sg && w_su && w_sd &&
++                         !(n == 1 && native_shexp_q6k_ok(w_sg->native_type, w_su->native_type, w_sd->native_type,
++                                                         (int) N, (int) g.n_ff));
+     sh_read = glue_on && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 && ((uintptr_t) w_gi->data & 15u) == 0;
+     {
+         PdlScope ps(pdl);   // after the out projection's kernel
+@@ -368,7 +384,27 @@
+             }
+             hc_fused_read(h, cs);
+         } else {
+-            gr_read_group(1, true, v_.inj_, v_.inj2_);
++#if BASALT_CUDA_CC == 86
++            // Only the strict staged, single-GPU A3B decode route. Shared gate is
++            // folded only when the old path would have issued the paired GEMV.
++            const bool try_hc8_route = basalt::core::exp_flag("sm86_hc8_route",0)==1 &&
++                dm && v_.dm_->stage_src != nullptr && !pk_ring && !g.dense() &&
++                N==2048 && HC==4 && g.hc_lr==256 && NE==256 && K==8 && n>=1 && n<=8 &&
++                router_multi && w_router->data && w_router->bytes==(uint64_t)NE*N*2 &&
++                ((uintptr_t)w_router->data&3u)==0;
++            if(try_hc8_route) {
++                auto fa=gr_args(1,true,v_.inj_,v_.inj2_);
++                try {
++                    routed=hc8_gr_route_a3b(fa.data(),n,(const uint16_t*)w_router->data,v_.logits_,
++                                          v_.ids_,v_.w_,g.norm_topk,
++                                          shared_pair_eligible?(const uint16_t*)w_gi->data:nullptr,
++                                          shared_pair_eligible?v_.sh_g_:nullptr,cs);
++                    hc8_route_pair=routed && shared_pair_eligible;
++                } catch(const std::exception& e) {err=std::string("verify HC8 A3B router: ")+e.what();return false;}
++                if(routed && l==v_.lb_) basalt::log::info("basalt verify","SM86 HC8 cooperative router 256/8 captured, T=%d",n);
++            }
++#endif
++            if(!routed) gr_read_group(1, true, v_.inj_, v_.inj2_);
+         }
+     }
+     if (g.dense()) return dense_ffn(l, v);   // the feed-forward is a gated MLP: no router, experts or side branch
+@@ -383,14 +419,9 @@
+     const bool route_planned = !routed && router_multi && !dm && v_.ar_on() && n * (int) K <= kRoutePlanMax;
+     // the shared expert's gate input as one more row of the router's launch (the same input, each output's own bits);
+     // not where the shared expert's fused one-token kernel dots it
+-    const WeightRef* w_sg = v.get("ffn_gate_shexp.weight");
+-    const WeightRef* w_su = v.get("ffn_up_shexp.weight");
+-    const WeightRef* w_sd = v.get("ffn_down_shexp.weight");
+-    const bool sh_pair = !routed && router_multi && !sh_read && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 &&
+-                         ((uintptr_t) w_gi->data & 3u) == 0 && w_sg && w_su && w_sd &&
+-                         !(n == 1 && native_shexp_q6k_ok(w_sg->native_type, w_su->native_type, w_sd->native_type,
+-                                                         (int) N, (int) g.n_ff));
++    const bool sh_pair = hc8_route_pair || (!routed && router_multi && !sh_read && shared_pair_eligible);
+     if (routed) {
++        if(hc8_route_pair && sh_fork) cudaEventRecord(v_.ev_rg_,cs);
+     } else if (router_multi) {
+         try {
+             PdlScope ps(pdl);   // after the hc read's last kernel (the fork adds no node on this stream)
+--- a/tests/models/qwen4exp/kernels/hc8_parity.cpp
++++ b/tests/models/qwen4exp/kernels/hc8_parity.cpp
+@@ -12,6 +12,9 @@
+ //
+ //     build/hc8_parity [--bench] [--a3b]   (--a3b: Qwen4-35B-A3B's widths instead of Flash-Next's)
+ #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
++#include "basalt/kernels/bf16_gemv.hpp"
++#include "basalt/models/qwen4exp/kernels/native_router.hpp"
++#include <stdexcept>
+ #include "basalt/models/qwen4exp/kernels/gr.hpp"
+ #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+ #include "basalt/models/qwen4exp/prefill/gemm.hpp"
+@@ -30,6 +33,9 @@
+ #include <string>
+ #include <vector>
+ 
++namespace basalt::kernels {
++bool hc8_gr_route_a3b(const FusedGrArgs*,int,const uint16_t*,float*,int32_t*,float*,bool,const uint16_t*,float*,void*);
++}
+ namespace K = basalt::kernels;
+ 
+ namespace {
+@@ -152,6 +158,114 @@
+         expect(cudaDeviceSynchronize() == cudaSuccess, "read sync");
+     };
+ #ifdef _WIN32
++    if (argc > 1 && std::string(argv[argc-1]) == "--route-check") {
++        expect(a3b && N==2048 && LR==256,"router check A3B shape");
++        if(g_fail) return 1;
++        auto ck=[](cudaError_t e,const char* where) {
++            if(e!=cudaSuccess) throw std::runtime_error(std::string(where)+": "+cudaGetErrorString(e));
++        };
++        cudaStream_t st=nullptr;
++        ck(cudaStreamCreateWithFlags(&st,cudaStreamNonBlocking),"create stream");
++        std::vector<uint16_t> wr(256*N),wg(N),zeros(256*N);
++        for(auto& x:wr) x=bf16(.02f*nd(rng));
++        for(auto& x:wg) x=bf16(.02f*nd(rng));
++        uint16_t *dwr=nullptr,*dwg=nullptr;
++        ck(cudaMalloc((void**)&dwr,wr.size()*2),"router weights");
++        ck(cudaMalloc((void**)&dwg,wg.size()*2),"gate weights");
++        ck(cudaMemcpy(dwg,wg.data(),wg.size()*2,cudaMemcpyHostToDevice),"copy gate");
++        struct RouteOut {float* logits;int32_t* ids;float* weights;float* gate;};
++        RouteOut rr[2]{};
++        for(auto& z:rr) {
++            ck(cudaMalloc((void**)&z.logits,8*256*4),"logits");
++            ck(cudaMalloc((void**)&z.ids,8*8*4),"ids");
++            ck(cudaMalloc((void**)&z.weights,8*8*4),"weights");
++            ck(cudaMalloc((void**)&z.gate,8*4),"gate");
++        }
++        auto args_for=[&](Out& out,int n,bool apply,bool inject) {
++            std::vector<K::FusedGrArgs> a(n);
++            for(int j=0;j<n;++j) {
++                auto& x=a[j];
++                x.R=out.R+(size_t)j*D;x.R_out=out.R+(size_t)j*D;x.apply=apply;
++                x.bo_prev=dbo+(size_t)j*N;x.inj_prev=dinj+(size_t)j*HC;
++                x.w_norm=dwn;x.w_down=(const uint16_t*)kd;x.w_up=(const uint16_t*)ku;
++                x.w_inject=inject?(const uint16_t*)ki:nullptr;
++                x.eps=EPS;x.lo=out.lo+(size_t)j*LR;x.rs=out.rs+(size_t)j*HC;
++                x.inject_out=out.io+(size_t)j*HC;x.mixed=out.mix+(size_t)j*N;
++            }
++            return a;
++        };
++        auto reset=[&](Out& out) {ck(cudaMemcpy(out.R,R.data(),R.size()*4,cudaMemcpyHostToDevice),"reset R");};
++        auto compare=[&](const void* a,const void* b,size_t bytes,const char* label) {
++            std::vector<unsigned char> x(bytes),y(bytes);
++            ck(cudaMemcpy(x.data(),a,bytes,cudaMemcpyDeviceToHost),"download reference");
++            ck(cudaMemcpy(y.data(),b,bytes,cudaMemcpyDeviceToHost),"download fused");
++            if(x==y) return true;
++            size_t i=0;while(i<bytes && x[i]==y[i]) ++i;
++            uint32_t v0=0,v1=0;size_t p=i/4*4;
++            if(p+4<=bytes){std::memcpy(&v0,x.data()+p,4);std::memcpy(&v1,y.data()+p,4);}
++            std::printf("DIFF %s element=%zu ref=%08x fused=%08x\n",label,i/4,v0,v1);
++            return false;
++        };
++        int cases=0;
++        _putenv_s("BASALT_SM86_HC8_PAIR_DOWN","1");
++        for(int tie=0;tie<=1;++tie) {
++            const auto& w=tie?zeros:wr;
++            ck(cudaMemcpy(dwr,w.data(),w.size()*2,cudaMemcpyHostToDevice),"copy router");
++            for(int n=1;n<=8;++n) for(int norm=0;norm<=1;++norm) for(int gate=0;gate<=1;++gate) {
++                bool apply=((n+norm)&1)!=0,inject=((n+gate)&1)!=0;
++                reset(o[0]);reset(o[1]);
++                auto a0=args_for(o[0],n,apply,inject),a1=args_for(o[1],n,apply,inject);
++                expect(K::hc8_gr_read_multi(a0.data(),n,N,HC,st),"reference HC8");
++                if(gate) K::bf16_gemv_fp32_mmvf_pair(o[0].mix,N,dwr,rr[0].logits,256,256,dwg,rr[0].gate,1,1,N,n,st);
++                else K::bf16_gemv_fp32_mmvf_multi(o[0].mix,N,dwr,rr[0].logits,256,N,256,n,st);
++                K::native_router_multi(rr[0].logits,rr[0].ids,rr[0].weights,n,256,8,st,norm!=0);
++                ck(cudaStreamSynchronize(st),"reference complete");
++                auto launch=[&] {
++                    if(!K::hc8_gr_route_a3b(a1.data(),n,dwr,rr[1].logits,rr[1].ids,rr[1].weights,norm!=0,
++                                           gate?dwg:nullptr,gate?rr[1].gate:nullptr,st))
++                        throw std::runtime_error("cooperative HC8 route unavailable");
++                };
++                auto equal=[&] {
++                    bool ok=true;
++                    ok=compare(o[0].R,o[1].R,(size_t)n*D*4,"R")&&ok;
++                    ok=compare(o[0].lo,o[1].lo,(size_t)n*LR*4,"lo")&&ok;
++                    ok=compare(o[0].rs,o[1].rs,(size_t)n*HC*4,"rs")&&ok;
++                    ok=compare(o[0].mix,o[1].mix,(size_t)n*N*4,"mixed")&&ok;
++                    if(inject) ok=compare(o[0].io,o[1].io,(size_t)n*HC*4,"inject")&&ok;
++                    ok=compare(rr[0].logits,rr[1].logits,(size_t)n*256*4,"logits")&&ok;
++                    ok=compare(rr[0].ids,rr[1].ids,(size_t)n*8*4,"ids")&&ok;
++                    ok=compare(rr[0].weights,rr[1].weights,(size_t)n*8*4,"weights")&&ok;
++                    if(gate) ok=compare(rr[0].gate,rr[1].gate,(size_t)n*4,"gate")&&ok;
++                    return ok;
++                };
++                launch();ck(cudaStreamSynchronize(st),"direct complete");
++                bool direct=equal();
++                if(!direct) {std::printf("DIRECT FAIL T=%d norm=%d gate=%d tie=%d\n",n,norm,gate,tie);return 1;}
++                reset(o[1]);
++                cudaGraph_t graph=nullptr;cudaGraphExec_t exec=nullptr;
++                ck(cudaStreamBeginCapture(st,cudaStreamCaptureModeThreadLocal),"begin capture");
++                launch();
++                ck(cudaStreamEndCapture(st,&graph),"end capture");
++                size_t nodes=0;ck(cudaGraphGetNodes(graph,nullptr,&nodes),"graph nodes");
++                if(nodes!=2) {std::printf("unexpected graph node count %zu\n",nodes);return 1;}
++                ck(cudaGraphInstantiateWithFlags(&exec,graph,0),"instantiate");
++                for(int rep=0;rep<2;++rep) {
++                    reset(o[1]);
++                    ck(cudaGraphLaunch(exec,st),"graph launch");
++                    ck(cudaStreamSynchronize(st),"graph complete");
++                    if(!equal()){std::printf("GRAPH FAIL T=%d norm=%d gate=%d tie=%d rep=%d\n",n,norm,gate,tie,rep);return 1;}
++                }
++                ck(cudaGraphExecDestroy(exec),"destroy exec");ck(cudaGraphDestroy(graph),"destroy graph");
++                ++cases;
++                std::printf("ROUTE BITWISE T=%d norm=%d gate=%d tie=%d apply=%d inject=%d nodes=%zu\n",n,norm,gate,tie,apply,inject,nodes);
++            }
++        }
++        _putenv_s("BASALT_SM86_HC8_PAIR_DOWN","0");
++        for(auto& z:rr){cudaFree(z.logits);cudaFree(z.ids);cudaFree(z.weights);cudaFree(z.gate);}
++        cudaFree(dwr);cudaFree(dwg);cudaStreamDestroy(st);
++        std::printf("ROUTE CASES PASSED %d/64\n",cases);
++        return (g_fail || cases!=64)?1:0;
++    }
+     // Compare both dispatches in one process, with identical data and outputs.
+     if (argc > 1 && std::string(argv[argc-1]) == "--paired-check") {
+         expect(a3b && N == 2048 && LR == 256, "paired check A3B shape");

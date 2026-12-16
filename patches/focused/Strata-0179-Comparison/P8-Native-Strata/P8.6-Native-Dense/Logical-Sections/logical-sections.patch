@@ -1,0 +1,249 @@
+--- a/src/core/model_file.cpp
++++ b/src/core/model_file.cpp
+@@ -21,12 +21,18 @@
+ // ================================ byte ranges ================================
+ 
+ bool FileRange::exists() const {
++    if(bytes)if(auto v=virtual_reads(path);v && v->intersects(offset,bytes))
++        for(auto span:v->spans)
++            if(offset>=span.begin&&offset-span.begin<=span.bytes&&bytes<=span.bytes-(offset-span.begin))return true;
+     uint64_t sz = 0;
+     if (path.empty() || !platform::file_size(path, sz)) return false;
+     return offset <= sz && (bytes == 0 || bytes <= sz - offset);
+ }
+ 
+ uint64_t FileRange::size() const {
++    if(bytes)if(auto v=virtual_reads(path);v && v->intersects(offset,bytes))
++        for(auto span:v->spans)
++            if(offset>=span.begin&&offset-span.begin<=span.bytes&&bytes<=span.bytes-(offset-span.begin))return bytes;
+     uint64_t sz = 0;
+     if (path.empty() || !platform::file_size(path, sz) || offset > sz) return 0;
+     return bytes != 0 ? bytes : sz - offset;
+@@ -87,6 +93,11 @@
+ }
+ 
+ bool read_range(const FileRange& r, std::vector<uint8_t>& out, std::string& err) {
++    if(r.bytes)if(auto v=virtual_reads(r.path);v&&v->intersects(r.offset,r.bytes)){
++        if(!r.exists()||r.bytes>SIZE_MAX){err="invalid virtual range";return false;}
++        out.resize((size_t)r.bytes);
++        return read_range_at(r,0,out.data(),r.bytes,err);
++    }
+     uint64_t sz = 0;
+     if (r.path.empty() || !platform::file_size(r.path, sz)) { err = "cannot open " + r.path; return false; }
+     if (r.offset > sz || (r.bytes != 0 && r.bytes > sz - r.offset)) {
+@@ -358,6 +369,21 @@
+ }
+ 
+ FileRange ModelFile::range(const std::string& name) const {
++    // Metadata-only Compact companion: logical ranges are never mapped or
++    // read as physical file contents. The native source must register first.
++    if(meta_loaded_ && (name=="dense"||name=="gguf")) {
++        const auto* rec=meta_.get("native_dense_sections");
++        if(rec) {
++            const auto* span=rec->get(name);
++            const auto* off=span?span->get("offset"):nullptr;
++            const auto* n=span?span->get("bytes"):nullptr;
++            if(!meta_.get("native_dense_map")||find(name)||!off||!n||
++               off->type!=Json::Type::Int||off->neg||n->type!=Json::Type::Int||n->neg||
++               off->u64()<(1ull<<40)||off->u64()>(2ull<<40)||off->u64()<file_bytes_||
++               !n->u64()||n->u64()>(16ull<<30))return {};
++            return FileRange(path_,off->u64(),n->u64());
++        }
++    }
+     const Section* s = find(name);
+     // an empty section reads as absent (a zero size would mean "to the end of the file")
+     if (s == nullptr || s->bytes == 0) return {};
+@@ -411,19 +437,28 @@
+ bool ModelFile::register_gguf_view(std::string& err) const {
+     const Json* kv = meta_.get("gguf_kv");
+     const Json* tensors = meta_.get("tensors");
+-    const Section* gg = find("gguf");
++    const FileRange gg = range("gguf");
++    const bool native_virtual=meta_.get("native_dense_sections")!=nullptr;
++    if(native_virtual){
++        const auto d=range("dense");
++        if(gg.empty()||d.empty()||
++           (d.offset<=gg.offset ? gg.offset-d.offset<d.bytes : d.offset-gg.offset<gg.bytes)){
++            err="native dense: invalid logical section layout";return false;
++        }
++    }
+     if (kv == nullptr || !kv->is_object() || tensors == nullptr || !tensors->is_object()) {
+         err = path_ + ": meta has no gguf_kv / tensors";
+         return false;
+     }
+     auto view = std::make_shared<VirtualGguf>();
++    if(native_virtual)view->logical_file_size=gg.offset+gg.bytes;
+     for (const auto& [k, v] : kv->members) view->meta.emplace(k, meta_value(v));
+     auto is_nonneg_int = [](const Json* j) { return j != nullptr && j->type == Json::Type::Int && !j->neg; };
+     for (const auto& [name, t] : tensors->members) {
+         const Json* type_id = t.get("type_id");
+         const Json* shape = t.get("shape");
+         const Json* off = t.get("offset");
+-        if (gg == nullptr || !is_nonneg_int(type_id) || type_id->u64() > std::numeric_limits<uint32_t>::max() ||
++        if (gg.empty() || !is_nonneg_int(type_id) || type_id->u64() > std::numeric_limits<uint32_t>::max() ||
+             shape == nullptr || !shape->is_array() || !is_nonneg_int(off) ||
+             shape->items.empty() || shape->items.size() > 4 || shape->count != shape->items.size()) {
+             err = path_ + ": meta.tensors['" + name + "'] is malformed (or there is no gguf section)";
+@@ -440,25 +475,25 @@
+         }
+         ti.type = (uint32_t) type_id->u64();
+         // a tensor may name another section (the Engram table); its offset is relative to that section
+-        const Section* sec = gg;
++        FileRange sec = gg;
+         if (const Json* sn = t.get("section"); sn != nullptr && sn->is_string()) {
+-            sec = find(sn->s);
+-            if (sec == nullptr) {
++            sec = range(sn->s);
++            if (sec.empty() || native_virtual) {
+                 err = path_ + ": tensor " + name + " names a missing section " + sn->s;
+                 return false;
+             }
+         }
+-        if (off->u64() > sec->bytes) {
++        if (off->u64() > sec.bytes) {
+             err = path_ + ": tensor " + name + " runs past the end of its section";
+             return false;
+         }
+         if (const Json* nb = t.get("bytes")) {
+-            if (!is_nonneg_int(nb) || nb->u64() > sec->bytes - off->u64()) {
++            if (!is_nonneg_int(nb) || nb->u64() > sec.bytes - off->u64()) {
+                 err = path_ + ": tensor " + name + " runs past the end of its section";
+                 return false;
+             }
+         }
+-        ti.offset = sec->offset + off->u64();
++        ti.offset = sec.offset + off->u64();
+         view->tensors.push_back(std::move(ti));
+     }
+     gguf_register_virtual(path_, std::move(view));
+--- a/include/basalt/artifact/gguf_reader.hpp
++++ b/include/basalt/artifact/gguf_reader.hpp
+@@ -476,6 +476,7 @@
+ // (a .basalt model file's `meta` section) and every tensor offset is an absolute file offset.  Registered under the
+ // file's path, so everything that opens `GgufFile(path)` reads the tensors in place from it.
+ struct VirtualGguf {
++    uint64_t logical_file_size=0;  // 0: physically backed view; else read through Loader
+     std::map<std::string, MetaValue> meta;
+     std::vector<TensorInfo> tensors;   // offset: absolute, from the start of the file
+ };
+@@ -529,7 +530,10 @@
+         auto it = meta_.find(key);
+         return it == meta_.end() ? nullptr : &it->second;
+     }
+-    const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
++    const uint8_t* tensor_data(const TensorInfo& t) const {
++        if(logical_only_)throw std::runtime_error("GGUF: native Strata tensor requires the streaming loader");
++        return base_ + data_start_ + t.offset;
++    }
+ 
+ private:
+     void open() {
+@@ -552,6 +556,8 @@
+         const auto it = reg.find(path_);
+         if (it != reg.end()) {
+             virtual_ = true;
++            logical_only_=it->second->logical_file_size!=0;
++            if(logical_only_)size_=it->second->logical_file_size;
+             meta_ = it->second->meta;
+             tensors_ = it->second->tensors;
+             version_ = 3;
+@@ -625,6 +631,7 @@
+     uint32_t version_ = 0;
+     platform::MappedFile map_;
+     bool virtual_ = false;
++    bool logical_only_ = false;
+     std::vector<TensorInfo> tensors_;
+     std::map<std::string, MetaValue> meta_;
+ };
+--- a/compat/q4s/q4s_dense_source.hpp
++++ b/compat/q4s/q4s_dense_source.hpp
+@@ -2,4 +2,5 @@
+ #include "basalt/core/model_file.hpp"
+ namespace basalt::compat {
+ bool register_q4s_dense_source(const core::ModelFile&,const core::FileRange&,std::string&);
++bool build_q4s_hc8(const core::ModelFile&,std::map<std::string,core::Hc8Copy>&,std::string&);
+ }
+--- a/compat/q4s/q4s_dense_source.cpp
++++ b/compat/q4s/q4s_dense_source.cpp
+@@ -159,6 +159,8 @@
+                 require(r.cols>0&&r.cols<=8192&&r.rows>0&&r.rows<=248320&&r.raw.elements%r.cols==0,"invalid source dimensions");
+                 r.src_rows=r.raw.elements/r.cols;
+                 require(r.rm=="identity"||r.rm=="tail"||r.rm=="all"||r.rm=="head"||r.rm=="index_k","row transform");
++                require((r.rm!="tail"||r.rows==8192)&&(r.rm!="all"||r.rows==4096)&&
++                    (r.rm!="head"||r.rows==32),"row transform geometry");
+                 require(r.cm=="identity"||(r.cm=="blocks"&&r.cols==4096)||(r.cm=="head"&&r.cols==32),"column transform");
+                 require(r.op=="identity"||r.op=="plus1"||r.op=="negexp","value transform");
+                 require(!r.unrotate||r.cols%128==0,"FWHT width");
+@@ -224,4 +226,51 @@
+     core::virtual_read_registry()[pack.path()]=std::move(v);
+     return true;
+ }
+-}
++bool build_q4s_hc8(const core::ModelFile& pack,std::map<std::string,core::Hc8Copy>& out,std::string& err){
++    try{
++        std::vector<uint8_t> ix;
++        if(!core::read_range(pack.range("dense.index"),ix,err))return false;
++        std::istringstream lines(std::string(ix.begin(),ix.end()));std::string line;
++        std::map<std::string,core::Hc8Copy> copies;
++        const auto dense=pack.range("dense");
++        while(std::getline(lines,line)){
++            if(line.empty()||line[0]=='#')continue;
++            std::istringstream in(line);std::string name;int file,kind;uint64_t off,n,dst,db,k,r;
++            require(bool(in>>name>>file>>kind>>off>>n>>dst>>db>>k>>r),"HC8 index");
++            const bool hc=(name.rfind("blk.",0)==0&&
++                (name.find(".hc_attn_")!=std::string::npos||name.find(".hc_ffn_")!=std::string::npos)&&
++                (name.ends_with("_down.weight")||name.ends_with("_up.weight")||name.ends_with("_inject.weight")))||
++                name=="output_hc_down.weight"||name=="output_hc_up.weight";
++            if(!hc)continue;
++            require(file==0&&kind==4&&r>0&&r<=8192&&k>0&&k<=8192&&k%32==0&&
++                n==mul(mul(r,k),2)&&off<=dense.bytes&&n<=dense.bytes-off,"HC8 source layout "+name);
++            core::Hc8Copy c;c.rows=(uint32_t)r;c.cols=(uint32_t)k;c.srow=(uint32_t)((k/32+7)&~7ull);
++            uint64_t codes=mul(r,k),scales=mul(mul(r,c.srow),2);
++            c.data.assign(size_t(codes+scales),0);
++            std::vector<uint8_t> raw(size_t(k)*2*64);
++            for(uint64_t row=0;row<r;row+=64){
++                uint64_t count=(std::min)(64ull,r-row);
++                if(!core::read_range_at(dense,off+row*k*2,raw.data(),count*k*2,err))return false;
++                for(uint64_t i=0;i<count;++i)for(uint64_t j=0;j<k;j+=32){
++                    float x[32],amax=0;
++                    for(int z=0;z<32;++z){x[z]=unbf16(get16(raw.data()+2*(i*k+j+z)));amax=(std::max)(amax,std::fabs(x[z]));}
++                    uint16_t h=basalt::kernels::f16_from_f32(amax/127.f);
++                    float d=qc::half_to_float(h);require(std::isfinite(d),"HC8 scale");
++                    put16(c.data.data()+codes+2*((row+i)*c.srow+j/32),h);
++                    for(int z=0;z<32;++z){
++                        float v=d>0?x[z]/d:0;
++                        v=(std::max)(-127.f,(std::min)(127.f,v));
++                        float a=std::floor(v),f=v-a;
++                        int q=int(a)+(f>0.5f||(f==0.5f&&(int(a)&1))?1:0);
++                        c.data[(row+i)*k+j+z]=uint8_t(int8_t(q));
++                    }
++                }
++            }
++            require(copies.emplace(name,std::move(c)).second,"duplicate HC8 tensor");
++        }
++        require(copies.size()==242,"Compact HC8 matrix count");
++        out=std::move(copies);return true;
++    }catch(const std::exception& e){err=std::string("native HC8: ")+e.what();return false;}
++}
++
++}
+--- a/src/models/qwen4exp/load/engine_run.cpp
++++ b/src/models/qwen4exp/load/engine_run.cpp
+@@ -234,9 +234,14 @@
+         }
+         if (!hc_fp8) {   // the 8-bit hyper-connection copies
+             std::map<std::string, basalt::core::Hc8Copy> table;
+-            if (!basalt::core::hc8_read(srcs.hc8, table, merr)) {
+-                return fatal_start_error(o.model + ": " + merr);
+-            }
++            bool hc_ok=false;
++#if BASALT_CUDA_CC == 86
++            if(native_strata_trunk && model_file.meta().get("native_dense_sections"))
++                hc_ok=basalt::compat::build_q4s_hc8(model_file,table,merr);
++            else
++#endif
++                hc_ok=basalt::core::hc8_read(srcs.hc8,table,merr);
++            if(!hc_ok)return fatal_start_error(o.model+": "+merr);
+             if (!mtp_sidecar.path().empty()) {
+                 std::map<std::string, basalt::core::Hc8Copy> mt;
+                 if (!basalt::core::hc8_read(mtp_sidecar.range("hc8"), mt, merr))

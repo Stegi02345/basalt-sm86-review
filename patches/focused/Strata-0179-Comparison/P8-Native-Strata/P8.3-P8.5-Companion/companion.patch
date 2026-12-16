@@ -1,0 +1,265 @@
+--- /dev/null
++++ b/compat/q4s/q4s_native_index.cpp
+@@ -0,0 +1,55 @@
++// Index and manifest only: never emit experts.bin.
++#include "q4s_source.hpp"
++#include <algorithm>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <stdexcept>
++namespace fs=std::filesystem;
++int main(int argc,char** argv) {
++    if(argc!=4||(std::string(argv[1])!="trunk"&&std::string(argv[1])!="mtp")){
++        std::cerr<<"usage: q4s_native_index trunk|mtp INPUT.strata NEW_DIR\n";return 2;
++    }
++    const bool mtp=std::string(argv[1])=="mtp";
++    try {
++        basalt::compat::Q4sExpertSource src;
++        strata::artifact::StrataFileReader rd;
++        std::string err;
++        if(!src.open(argv[2],mtp?1:40,256,mtp,err)||!rd.open(argv[2],err))
++            throw std::runtime_error(err);
++        fs::path out=argv[3],tmp=out;tmp+=".part";
++        if(fs::exists(out)||!fs::create_directory(tmp))
++            throw std::runtime_error("index destination exists");
++        std::ofstream manifest(tmp/"manifest.json",std::ios::binary);
++        manifest<<rd.manifest_json();manifest.close();
++        std::ofstream txt(tmp/"experts.txt");
++        uint64_t total=0;
++        if(mtp){
++            uint64_t stride=(src.max_blob()+255ull)&~255ull;
++            txt<<"format q4s\ngu_type 150\nd_type 150\nn_embd 2048\nn_ff 512\nn_expert 256\nblob_bytes "<<stride<<"\n";
++            total=stride*256;
++        }else{
++            txt<<"# experts v8: native Strata compact (n_expert 256)\n";
++            for(int l=0;l<40;++l){
++                uint64_t slots[256],max_slot=0;
++                for(int e=0;e<256;++e){
++                    slots[e]=(256ull+src.header(l,e)->body_bytes+255ull)&~255ull;
++                    max_slot=std::max(max_slot,slots[e]);
++                }
++                txt<<l<<" 150 150 "<<total<<" "<<max_slot<<" 150\n";
++                for(int e=0;e<256;++e){
++                    txt<<"e "<<l<<" "<<e<<" 150 150 150 "<<slots[e]<<"\n";
++                    total+=slots[e];
++                }
++            }
++        }
++        txt.close();
++        std::ofstream provenance(tmp/"source.txt");
++        provenance<<fs::canonical(argv[2]).u8string()<<"\n"<<fs::file_size(argv[2])<<"\n";
++        provenance.close();
++        if(!manifest||!txt||!provenance)throw std::runtime_error("index write failed");
++        fs::rename(tmp,out);
++        std::cout<<"NATIVE_STRATA_INDEX_OK "<<total<<" bytes, "<<src.count()<<" experts\n";
++        return 0;
++    } catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}
++}
+--- a/compat/q4s/CMakeLists.txt
++++ b/compat/q4s/CMakeLists.txt
+@@ -39,7 +39,10 @@
+ find_package(Python3 COMPONENTS Interpreter REQUIRED)
+ add_test(NAME q4s_source_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_source.py $<TARGET_FILE:q4s_export>)
+ set_tests_properties(q4s_source_test PROPERTIES LABELS cpu TIMEOUT 300)
+-
+-# Native reader gate: host-only; no GPU kernel build needed.
+-add_executable(q4s_direct_source_test q4s_direct_source_test.cpp)
+-target_link_libraries(q4s_direct_source_test PRIVATE q4s_source)
++
++# Native reader gate: host-only; no GPU kernel build needed.
++add_executable(q4s_direct_source_test q4s_direct_source_test.cpp)
++target_link_libraries(q4s_direct_source_test PRIVATE q4s_source)
++
++add_executable(q4s_native_index q4s_native_index.cpp)
++target_link_libraries(q4s_native_index PRIVATE q4s_source)
+--- a/tools/convert/q4s_experts.py
++++ b/tools/convert/q4s_experts.py
+@@ -60,3 +60,48 @@
+     def chunks(self):
+         with self.path.open("rb") as f:
+             while b:=f.read(8*1024*1024):yield b
++
++def full_digest(path):
++    h=hashlib.sha256()
++    with Path(path).open("rb") as f:
++        for b in iter(lambda:f.read(8<<20),b""):h.update(b)
++    return h.hexdigest()
++
++class NativeQ4sExperts:
++    """Index-only expert source. C++ validates every body at resident load."""
++    def __init__(self,directory,kv):
++        root=Path(directory)
++        try:
++            if [int(kv.get("qwen4exp."+k,-1)) for k in
++                ("embedding_length","expert_feed_forward_length","expert_count","block_count")] != [2048,512,256,40]:
++                raise ConvertError("native Q4S requires 40-layer A3B")
++            if str(kv.get("qwen4exp.dense_rot","0"))!="0":
++                raise ConvertError("native Q4S requires unrotated dense projections")
++            source,size=(root/"source.txt").read_text(encoding="utf-8").splitlines()
++            self.source=Path(source).resolve(strict=True)
++            if self.source!=Path(kv["qwen4exp.strata_experts"]).resolve(strict=True) or self.source.stat().st_size!=int(size):
++                raise ConvertError("dense and native source mismatch")
++            self.layout=(root/"experts.txt").read_bytes()
++            lines=self.layout.decode().splitlines()
++            if len(lines)!=1+40*257 or not lines[0].startswith("# experts v8: native Strata compact"):
++                raise ConvertError("invalid native layout")
++            off=0
++            for l in range(40):
++                base=1+l*257
++                a,g,d,o,slot,u=map(int,lines[base].split())
++                if (a,g,d,o,u)!=(l,150,150,off,150):raise ConvertError("invalid native layer")
++                sizes=[]
++                for e in range(256):
++                    tag,ll,ee,gt,dt,ut,b=lines[base+1+e].split()
++                    ll,ee,gt,dt,ut,b=map(int,(ll,ee,gt,dt,ut,b))
++                    if tag!="e" or (ll,ee,gt,dt,ut)!=(l,e,150,150,150) or not 256<=b<=MAX_SLOT or b%256:
++                        raise ConvertError("invalid native expert slot")
++                    sizes.append(b)
++                if max(sizes)!=slot:raise ConvertError("native slot maximum differs")
++                off+=sum(sizes)
++            self.total=off
++            self.record={"path":str(self.source),"bytes":self.source.stat().st_size,
++                         "sha256":full_digest(self.source),"expert_bytes":off}
++        except (OSError,ValueError,KeyError) as e:
++            raise ConvertError(f"native Q4S: {e}") from e
++    def layout_text(self):return self.layout
+--- a/tools/convert/convert.py
++++ b/tools/convert/convert.py
+@@ -1026,7 +1026,8 @@
+         die(str(e))
+     arch = A.for_architecture(source_architecture(paths[0]))
+     q4s_dir = getattr(a, "q4s_experts", None)
+-    if q4s_dir and arch.name != "qwen4exp":
++    q4s_native = getattr(a, "q4s_native_index", None)
++    if (q4s_dir or q4s_native) and arch.name != "qwen4exp":
+         die("--q4s-experts requires qwen4exp A3B")
+     if not arch.side_sections:
+         given = [o for o, v in (("--mmproj", a.mmproj and not arch.mmproj_only), ("--mtp-source", a.mtp_source), ("--mtp-dense", a.mtp_dense),
+@@ -1084,7 +1085,7 @@
+         mtp_ids = arch.mtp_layers(kv)
+         in_mtp = lambda n: (m := re.match(r"blk\.(\d+)\.", n)) is not None and int(m.group(1)) in mtp_ids
+         mtp_gguf = None
+-        if q4s_dir and mtp_ids:
++        if (q4s_dir or q4s_native) and mtp_ids:
+             raise S.ConvertError("Q4S trunk import does not take embedded GGUF MTP layers")
+         if mtp_ids:
+             # the drafter's layers come from the GGUF itself: its own dense pool and experts, the main sections without them
+@@ -1097,7 +1098,10 @@
+         else:
+             dense = S.Dense(model, a.compat_bf16, arch)
+             # a dense model (no routed experts, qwen4exp's n_expert 0) has no experts section
+-            if q4s_dir:
++            if q4s_native:
++                from q4s_experts import NativeQ4sExperts
++                experts = NativeQ4sExperts(q4s_native, kv)
++            elif q4s_dir:
+                 from q4s_experts import Q4sExperts
+                 experts = Q4sExperts(q4s_dir, kv)
+             else:
+@@ -1139,7 +1143,8 @@
+             job.chunks("dense", dense.chunks())
+             job.bytes("dense.index", dense.index_text())
+             if experts is not None:
+-                job.chunks("experts", experts.chunks(), experts.total)
++                if not q4s_native:
++                    job.chunks("experts", experts.chunks(), experts.total)
+                 job.bytes("experts.layout", experts.layout_text())
+             t = time.time()
+             offs = w.add_parts("gguf", [(src, off, size) for _, src, off, size, _ in tensors], TENSOR_ALIGN)
+@@ -1243,7 +1248,7 @@
+                 job.file("dspark/gguf", dspark)
+ 
+             sources = [source_record(p) for p in model.paths + ([mmproj] if vision and base is None else []) + ([dspark] if dspark else [])]
+-            if q4s_dir:
++            if q4s_dir or q4s_native:
+                 sources.append(source_record(experts.source))
+             meta = {
+                 "format": "basalt", "version": 2, "name": a.name,
+@@ -1267,6 +1272,8 @@
+                 **({"dfly2": base_meta["dfly2"]} if base is not None and "dfly2" in base_meta else {}),
+                 **({"dflash2": base_meta["dflash2"]} if base is not None and "dflash2" in base_meta else {}),
+             }
++            if q4s_native:
++                meta["native_strata_trunk"] = experts.record
+             if mtp_lost:
+                 meta["mtp"] = None   # the MTP layer was left out
+             if mtp_gguf is not None:
+@@ -1909,6 +1916,7 @@
+     ap.add_argument("--gguf", action="append", metavar="FILE",
+                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
+     ap.add_argument("--q4s-experts", metavar="DIR", help="native Q4S trunk export for matching dense GGUF")
++    ap.add_argument("--q4s-native-index", metavar="DIR", help="index-only native Strata experts; write a thin dense companion")
+     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
+     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
+     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
+@@ -2013,7 +2021,11 @@
+     ap.add_argument("--dry-run", action="store_true",
+                     help="with --gguf: print every section's offset and size and write nothing")
+     a = ap.parse_args()
+-    if a.q4s_experts and (not a.gguf or a.verify or a.checkpoint or a.splice or a.into or a.exl3 or a.nvfp4 or a.requant_dense_q6k):
++    if a.q4s_experts and a.q4s_native_index:
++        ap.error("choose either offline Q4S experts or native index")
++    if a.q4s_native_index and (a.sections_from or a.mtp_source or not a.no_vision):
++        ap.error("native Q4S companion requires --no-vision and no embedded drafter")
++    if (a.q4s_experts or a.q4s_native_index) and (not a.gguf or a.verify or a.checkpoint or a.splice or a.into or a.exl3 or a.nvfp4 or a.requant_dense_q6k):
+         ap.error("--q4s-experts requires a new --gguf conversion")
+     if a.ngram_from_base and not a.exl3:
+         ap.error("--ngram-from-base needs --exl3")
+--- /dev/null
++++ b/tools/convert/native_strata_mtp.py
+@@ -0,0 +1,54 @@
++"""Dense-only MTP companion, original .strata experts read by the C++ runtime."""
++import argparse,json,struct,sys
++from pathlib import Path
++sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
++from model_file import ModelFile,ModelWriter
++from q4s_experts import full_digest
++import hc8
++
++def build(source,index,dense,out):
++    source=source.resolve(strict=True)
++    path,size=(index/"source.txt").read_text(encoding="utf-8").splitlines()
++    if source!=Path(path).resolve(strict=True) or source.stat().st_size!=int(size):
++        raise ValueError("MTP index source mismatch")
++    layout=(index/"experts.txt").read_bytes()
++    fields=dict(line.split() for line in layout.decode().splitlines())
++    if set(fields)!={"format","gu_type","d_type","n_embd","n_ff","n_expert","blob_bytes"} or [fields[k] for k in ("format","gu_type","d_type","n_embd","n_ff","n_expert")]!=["q4s","150","150","2048","512","256"]:
++        raise ValueError("invalid MTP layout")
++    stride=int(fields["blob_bytes"])
++    if not 256<=stride<=4*1024*1024 or stride%256:raise ValueError("invalid MTP stride")
++    db=dense/"dense.bin";dt=(dense/"dense.txt").read_bytes();spans=[];names=set()
++    for line in dt.decode().splitlines():
++        if not line.strip():continue
++        name,kind,r,c,o,b=line.split()
++        r,c,o,b=map(int,(r,c,o,b))
++        if name in names or min(r,c,b)<=0 or o<0 or o+b>db.stat().st_size:raise ValueError("invalid MTP tensor "+name)
++        if kind in ("f32","bf16"):expected=r*c*(4 if kind=="f32" else 2)
++        elif kind=="q8_0" and c%32==0:expected=r*c//32*34
++        else:raise ValueError("unsupported MTP dtype "+kind)
++        if b!=expected:raise ValueError("MTP tensor byte count "+name)
++        spans.append((o,o+b));names.add(name)
++    spans.sort()
++    if any(a[1]>b[0] for a,b in zip(spans,spans[1:])):raise ValueError("MTP tensor overlap")
++    required={"fc_embedding.weight","fc_hidden.weight","self_attn.q_proj.weight","self_attn.k_proj.weight","self_attn.v_proj.weight","self_attn.o_proj.weight","mlp.shared_expert.gate_proj.weight","mlp.shared_expert.up_proj.weight","mlp.shared_expert.down_proj.weight"}
++    if not required<=names:raise ValueError("missing MTP tensor "+str(required-names))
++    with db.open("rb") as f:
++        def read(section,o,b):
++            if section!="mtp/dense":raise ValueError(section)
++            f.seek(o);v=f.read(b)
++            if len(v)!=b:raise ValueError("short MTP read")
++            return v
++        copies=hc8.section(read,b"",dt)
++    w=ModelWriter(str(out),exclusive=True)
++    w.add_file("mtp/dense",str(db));w.add_bytes("mtp/dense.index",dt)
++    w.add_bytes("mtp/experts.layout",layout);w.add_bytes("hc8",copies)
++    w.add_bytes("meta",json.dumps({"native_strata_mtp":{"path":str(source),"bytes":source.stat().st_size,"sha256":full_digest(source),"expert_bytes":256*stride}}).encode())
++    w.close()
++    m=ModelFile(str(out))
++    if "mtp/experts" in m.names() or not all(m.verify(n) for n in m.names()):raise ValueError("MTP companion verification failed")
++    print("NATIVE_MTP_COMPANION_OK",len(names),"tensors",out.stat().st_size,"bytes")
++
++if __name__=="__main__":
++    p=argparse.ArgumentParser(description=__doc__)
++    for k in ("source","index","dense","out"):p.add_argument(k,type=Path)
++    a=p.parse_args();build(a.source,a.index,a.dense,a.out)

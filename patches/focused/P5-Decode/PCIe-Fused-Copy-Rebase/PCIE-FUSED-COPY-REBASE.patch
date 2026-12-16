@@ -1,0 +1,231 @@
+--- a/src/models/qwen4exp/kernels/verify_kernels.cu
++++ b/src/models/qwen4exp/kernels/verify_kernels.cu
+@@ -769,6 +769,33 @@
+     for (long long i = (long long) tile * blockDim.x + threadIdx.x; i < per; i += stride)
+         to[i] = from[i];
+ }
++
++// Sources are immutable per-layer aliases indexed by the router's grouped
++// entries, NOT stage_ptr. Only one CTA per group publishes the destination.
++// All copying CTAs may run in any order: the main stream joins the copy
++// stream before its first read of stage_ptr or staging bytes.
++__global__ void fetch_rebase_sm86_kernel(const unsigned long long* __restrict__ aliases,
++                                         const int32_t* __restrict__ ids,
++                                         const int32_t* __restrict__ starts,
++                                         const int32_t* __restrict__ entries,
++                                         const int32_t* __restrict__ n,
++                                         unsigned long long* __restrict__ ptr,
++                                         uint4* __restrict__ dst,long long per) {
++    const int count=*n;
++    if(count<=0)return;
++    const unsigned groups=(unsigned)count;
++    const unsigned group=blockIdx.x%groups;
++    const unsigned tile=blockIdx.x/groups;
++    const unsigned tiles=(gridDim.x-1-group)/groups+1;
++    const unsigned long long address=aliases[ids[entries[starts[group]]]];
++    const uint4* __restrict__ from=reinterpret_cast<const uint4*>(address);
++    uint4* __restrict__ to=dst+(long long)group*per;
++    const long long stride=(long long)tiles*blockDim.x;
++    for(long long i=(long long)tile*blockDim.x+threadIdx.x;i<per;i+=stride)
++        to[i]=from[i];
++    if(tile==0 && threadIdx.x==0) ptr[group]=reinterpret_cast<unsigned long long>(to);
++}
++
+ #endif
+ __global__ void publish_staged_kinds_kernel(int32_t* kind, int32_t* cpu_count, const int32_t* dst,
+                                              const int32_t* entries, int cap) {
+@@ -861,6 +888,27 @@
+ #endif
+     fetch_blobs_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16));
+     check("fetch_blobs");
++}
++
++
++// Strict single-card device-staging only. The caller guarantees a completed
++// route (0 <= count <= cap <= 64), immutable IDs/group lists/alias table,
++// and an allocated cap*blob_bytes arena. No allocation, no host readback.
++void fetch_rebase_sm86(const unsigned long long* aliases,const int32_t* ids,
++                       const int32_t* starts,const int32_t* entries,const int32_t* n,
++                       unsigned long long* ptr,uint8_t* dst,int64_t blob_bytes,int cap,void* stream) {
++#if BASALT_CUDA_CC == 86
++    if(!aliases || !ids || !starts || !entries || !n || !ptr || !dst || !stream ||
++       cap<1 || cap>64 || blob_bytes<=0 || blob_bytes%16 || (reinterpret_cast<uintptr_t>(dst)&15u)) {
++        basalt::log::error("basalt","fetch_rebase_sm86: invalid staging arguments");std::exit(1);
++    }
++    fetch_rebase_sm86_kernel<<<48*8,256,0,(cudaStream_t)stream>>>(
++        aliases,ids,starts,entries,n,ptr,(uint4*)dst,(long long)(blob_bytes/16));
++    check("fetch_rebase_sm86");
++#else
++    (void)aliases;(void)ids;(void)starts;(void)entries;(void)n;(void)ptr;(void)dst;(void)blob_bytes;(void)cap;(void)stream;
++    basalt::log::error("basalt","fetch_rebase_sm86: SM86 only");std::exit(1);
++#endif
+ }
+ 
+ void publish_staged_kinds(int32_t* kind, int32_t* cpu_count, const int32_t* dst,
+--- a/src/models/qwen4exp/decode/verify/record_moe.cpp
++++ b/src/models/qwen4exp/decode/verify/record_moe.cpp
+@@ -26,7 +26,7 @@
+ #include <exception>
+ #include <string>
+ 
+-namespace basalt::kernels { void publish_staged_kinds(int32_t*, int32_t*, const int32_t*, const int32_t*, int, void*); }
++namespace basalt::kernels { void fetch_rebase_sm86(const unsigned long long*,const int32_t*,const int32_t*,const int32_t*,const int32_t*,unsigned long long*,uint8_t*,int64_t,int,void*); void publish_staged_kinds(int32_t*, int32_t*, const int32_t*, const int32_t*, int, void*); }
+ 
+ namespace basalt::core {
+ using namespace verify_detail;
+@@ -106,10 +106,20 @@
+             }
+             // Every group is bounded by the current layer's size and 64 slots.
+             // Different layer formats share the already allocated max-blob arena.
++#if BASALT_CUDA_CC == 86
++            if (basalt::core::exp_flag("sm86_pcie_fused",0)==1) {
++                fetch_rebase_sm86(v_.dm_->stage_src+l*g.n_expert,v_.ids_,
++                                  P->stage_start,P->stage_dst,&P->stage_count,P->stage_ptr,
++                                  v_.staging_,(int64_t)lay.blob_bytes(l),64,v_.dm_->stage_cs);
++                if(l==v_.lb_) basalt::log::info("basalt verify","SM86 fused PCIe copy/rebase captured T=%d",n);
++            } else
++#endif
++            {
+             fetch_blobs(P->stage_ptr, &P->stage_count, v_.staging_, (int64_t) lay.blob_bytes(l),
+                         64, v_.dm_->stage_cs);
+             rebase_ptrs(P->stage_ptr, &P->stage_count, v_.staging_, (int64_t) lay.blob_bytes(l),
+                         v_.dm_->stage_cs);
++            }
+             if (cudaEventRecord(v_.dm_->stage_join, v_.dm_->stage_cs) != cudaSuccess) {
+                 err = "SM86 device staging: join record failed"; return false;
+             }
+--- a/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
++++ b/tests/models/qwen4exp/kernels/dec_moe_parity.cpp
+@@ -48,6 +48,7 @@
+ #include <thread>
+ #include <vector>
+ 
++namespace basalt::kernels { void fetch_rebase_sm86(const unsigned long long*,const int32_t*,const int32_t*,const int32_t*,const int32_t*,unsigned long long*,uint8_t*,int64_t,int,void*); }
+ namespace K = basalt::kernels;
+ 
+ namespace {
+@@ -582,7 +583,7 @@
+ 
+ }  // namespace
+ 
+-static int stage_sm86_test(bool direct) {
++static int stage_sm86_test(bool direct, bool fused=false) {
+     auto mark = [](const char* phase) { std::fprintf(stderr, "[stage] %s\n", phase); std::fflush(stderr); };
+     auto bounded_sync = [&](cudaStream_t stream, const char* phase) {
+         mark(phase);
+@@ -605,6 +606,7 @@
+     // Ampere dfeba102: captured copy and relocated mapped source regression,
+     // adapted to the current DmRouteArgs/DmPlan ABI.
+     constexpr int T=8, Kpick=8, E=64, N=256, Count=T*Kpick;
++    const int stride=fused?1048592:8192; // 1 MiB + 16: aligned, deliberately non-power-of-two
+     mark("allocate ids");
+     auto* ids=dmal<int32_t>(Count);
+     mark("allocate res");
+@@ -618,11 +620,11 @@
+     mark("allocate plan");
+     auto* plan=dmal<K::DmPlan>(1);
+     mark("allocate stage");
+-    auto* stage=dmal<uint8_t>(E*8192);
++    auto* stage=dmal<uint8_t>((size_t)E*stride);
+     mark("allocate resident");
+-    auto* resident=dmal<uint8_t>(E*8192);
++    auto* resident=dmal<uint8_t>((size_t)E*stride);
+     mark("allocate host");
+-    auto* host=hmap<uint8_t>(2*E*8192);
++    auto* host=hmap<uint8_t>((size_t)2*E*stride);
+     uint8_t* mapped=nullptr;
+     mark("mapped pointer");
+     ck(cudaHostGetDevicePointer((void**)&mapped,host,0),"stage alias");
+@@ -633,9 +635,10 @@
+     ck(cudaStreamCreateWithFlags(&copy_cs,cudaStreamNonBlocking),"copy stream");
+     ck(cudaEventCreateWithFlags(&fork,cudaEventDisableTiming),"fork");
+     ck(cudaEventCreateWithFlags(&join,cudaEventDisableTiming),"join");
+-    for (size_t i=0;i<2*E*8192;++i) host[i]=(uint8_t)((i*17+(i/8192)*13+i/32768)%251);
++    for (size_t i=0;i<(size_t)2*E*stride;++i) host[i]=(uint8_t)((i*17+(i/stride)*13+i/(4*stride))%251);
+     size_t errors=0;
+-    for (int blob : {4096,8192}) {
++    const std::vector<int> sizes=fused?std::vector<int>{4096,8192,786448,1048592}:std::vector<int>{4096,8192};
++    for (int blob : sizes) {
+         K::DmRouteArgs a;
+         a.ids=ids; a.x=x; a.n_tok=T; a.k=Kpick; a.n_embd=N; a.n_expert=E;
+         a.res0=res; a.cache_base=resident; a.blob=blob;
+@@ -648,12 +651,19 @@
+             mark("fork");
+             ck(cudaEventRecord(fork,main_cs),"stage fork");
+             ck(cudaStreamWaitEvent(copy_cs,fork,0),"stage copy wait");
++            if(fused) {
++                mark("fused fetch/rebase");
++                K::fetch_rebase_sm86(aliases,ids,plan->stage_start,plan->stage_dst,&plan->stage_count,
++                                    plan->stage_ptr,stage,blob,64,copy_cs);
++                if(direct) bounded_sync(copy_cs,"fused fetch/rebase complete");
++            } else {
+             mark("fetch");
+             K::fetch_blobs(plan->stage_ptr,&plan->stage_count,stage,blob,64,copy_cs);
+             if (direct) bounded_sync(copy_cs,"fetch complete");
+             mark("rebase");
+             K::rebase_ptrs(plan->stage_ptr,&plan->stage_count,stage,blob,copy_cs);
+             if (direct) bounded_sync(copy_cs,"rebase complete");
++            }
+             mark("join");
+             ck(cudaEventRecord(join,copy_cs),"stage join");
+             ck(cudaStreamWaitEvent(main_cs,join,0),"stage main wait");
+@@ -667,20 +677,25 @@
+             mark("instantiate");
+             ck(cudaGraphInstantiate(&exec,graph,0),"stage instantiate");
+         }
+-        for (int rep=0;rep<4;++rep) {
++        for (int rep=0;rep<(fused?6:4);++rep) {
+             std::fprintf(stderr,"[stage] blob=%d replay=%d upload\n",blob,rep);
+             std::fflush(stderr);
+             std::vector<int32_t> hi(Count),hr(E);
+             std::vector<unsigned long long> ha(E);
+             for (int e=0;e<E;++e) {
+-                hi[e]=rep==3 ? (e/8*3+e%8)%E : e;
++                hi[e]=rep==4?7:rep==5?e%2:rep==3 ? (e/8*3+e%8)%E : e;
+                 hr[e]=rep==2 || (rep==0 && e%3==0) ? e : -1;
+-                ha[e]=(unsigned long long)(mapped+(size_t)(rep%2*E+e)*8192);
++                ha[e]=(unsigned long long)(mapped+(size_t)(rep%2*E+e)*stride);
+             }
+             if(rep==0) ha[61]=0;
+-            ck(cudaMemcpy(ids,hi.data(),Count*4,cudaMemcpyHostToDevice),"ids");
+-            ck(cudaMemcpy(res,hr.data(),E*4,cudaMemcpyHostToDevice),"res");
+-            ck(cudaMemcpy(aliases,ha.data(),E*8,cudaMemcpyHostToDevice),"alias relocation");
++            ck(cudaMemcpyAsync(ids,hi.data(),Count*4,cudaMemcpyHostToDevice,main_cs),"ids");
++            ck(cudaMemcpyAsync(res,hr.data(),E*4,cudaMemcpyHostToDevice,main_cs),"res");
++            ck(cudaMemcpyAsync(aliases,ha.data(),E*8,cudaMemcpyHostToDevice,main_cs),"alias relocation");
++            if(fused) {
++                ck(cudaMemsetAsync(plan,0xa5,sizeof(*plan),main_cs),"poison plan");
++                ck(cudaMemsetAsync(stage,0xa5,(size_t)E*blob+256,main_cs),"poison staging");
++            }
++            bounded_sync(main_cs,"input upload complete");
+             if (direct) launch();
+             else {
+                 mark("graph launch");
+@@ -717,9 +732,17 @@
+                     ++entry[i];errors+=hi[i]!=e||h.stage_tok[j]!=i/Kpick;
+                 }
+                 errors+=std::memcmp(bytes.data()+(size_t)q*blob,
+-                    host+(size_t)(rep%2*E+e)*8192,blob)!=0;
++                    host+(size_t)(rep%2*E+e)*stride,blob)!=0;
+             }
+             for(int i=0;i<Count;++i)errors+=entry[i]!=(h.kind[i]==1?1:0);
++            if(fused) {
++                // Inactive destination pointers and bytes must remain untouched, including zero misses.
++                for(int q=h.stage_count;q<64;++q) errors+=h.stage_ptr[q]!=0xa5a5a5a5a5a5a5a5ull;
++                auto guard=down(stage+(size_t)h.stage_count*blob,256);
++                auto end_guard=down(stage+(size_t)E*blob,256);
++                for(auto v:guard)errors+=v!=0xa5;
++                for(auto v:end_guard)errors+=v!=0xa5;
++            }
+             std::printf("device stage: blob=%d replay=%d groups=%d entries=%d CPU=%d errors=%zu\n",
+                 blob,rep,h.stage_count,staged,cpu,errors);
+         }
+@@ -737,6 +760,8 @@
+ int main(int argc, char** argv) {
+     setvbuf(stdout, nullptr, _IONBF, 0);
+     setvbuf(stderr, nullptr, _IONBF, 0);
++    if (argc == 2 && std::strcmp(argv[1], "--stage-sm86-fused") == 0) return stage_sm86_test(false,true);
++    if (argc == 2 && std::strcmp(argv[1], "--stage-sm86-fused-direct") == 0) return stage_sm86_test(true,true);
+     if (argc == 2 && std::strcmp(argv[1], "--stage-sm86") == 0) return stage_sm86_test(false);
+     if (argc == 2 && std::strcmp(argv[1], "--stage-sm86-direct") == 0) return stage_sm86_test(true);
+     if (argc < 2) {

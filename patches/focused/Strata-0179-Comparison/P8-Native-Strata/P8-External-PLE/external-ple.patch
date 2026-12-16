@@ -1,0 +1,128 @@
+--- a/tools/convert/convert.py
++++ b/tools/convert/convert.py
+@@ -1027,6 +1027,7 @@
+     arch = A.for_architecture(source_architecture(paths[0]))
+     q4s_dir = getattr(a, "q4s_experts", None)
+     q4s_native = getattr(a, "q4s_native_index", None)
++    native_ple = getattr(a, "q4s_native_ple", None)
+     if (q4s_dir or q4s_native) and arch.name != "qwen4exp":
+         die("--q4s-experts requires qwen4exp A3B")
+     if not arch.side_sections:
+@@ -1101,6 +1102,20 @@
+             if q4s_native:
+                 from q4s_experts import NativeQ4sExperts
+                 experts = NativeQ4sExperts(q4s_native, kv)
++                from q4s_experts import full_digest
++                from gguf_reader import GGUFFile
++                ple_path = Path(native_ple).resolve(strict=True)
++                pg = GGUFFile(ple_path)
++                if pg.metadata.get("general.architecture") != "strata-ple" or len(pg.tensors)!=1:
++                    raise S.ConvertError("native Strata: expected standalone PLE GGUF")
++                pt = pg.tensors[0]
++                if pt.name!="per_layer_token_embd.weight" or list(pt.shape)!=[128,160003086] or pt.type_name!="IQ4_NL" or pg.data_start+pt.offset+pt.expected_bytes()>ple_path.stat().st_size:
++                    raise S.ConvertError("native Strata: PLE tensor geometry or bounds")
++                for key in ("head_offsets","head_vocab_sizes","layer_multipliers"):
++                    k="qwen4exp.ple."+key
++                    if list(pg.metadata[k])!=list(kv[k]):
++                        raise S.ConvertError("native Strata: PLE metadata mismatch "+k)
++                ple_record={"path":str(ple_path),"bytes":ple_path.stat().st_size,"sha256":full_digest(ple_path)}
+             elif q4s_dir:
+                 from q4s_experts import Q4sExperts
+                 experts = Q4sExperts(q4s_dir, kv)
+@@ -1274,6 +1289,7 @@
+             }
+             if q4s_native:
+                 meta["native_strata_trunk"] = experts.record
++                meta["native_strata_ple"] = ple_record
+             if mtp_lost:
+                 meta["mtp"] = None   # the MTP layer was left out
+             if mtp_gguf is not None:
+@@ -1917,6 +1933,7 @@
+                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
+     ap.add_argument("--q4s-experts", metavar="DIR", help="native Q4S trunk export for matching dense GGUF")
+     ap.add_argument("--q4s-native-index", metavar="DIR", help="index-only native Strata experts; write a thin dense companion")
++    ap.add_argument("--q4s-native-ple", metavar="FILE", help="matching standalone PLE GGUF; keep table external")
+     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
+     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
+     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
+@@ -2021,6 +2038,8 @@
+     ap.add_argument("--dry-run", action="store_true",
+                     help="with --gguf: print every section's offset and size and write nothing")
+     a = ap.parse_args()
++    if bool(a.q4s_native_index) != bool(a.q4s_native_ple):
++        ap.error("native Q4S requires both --q4s-native-index and --q4s-native-ple")
+     if a.q4s_experts and a.q4s_native_index:
+         ap.error("choose either offline Q4S experts or native index")
+     if a.q4s_native_index and (a.sections_from or a.mtp_source or not a.no_vision):
+--- a/src/models/qwen4exp/load/engine_run.cpp
++++ b/src/models/qwen4exp/load/engine_run.cpp
+@@ -37,6 +37,7 @@
+     basalt::core::ModelSources srcs;
+     basalt::core::ModelFile model_file, df_sidecar, mtp_sidecar;
+     bool native_strata_trunk = false;
++    std::string native_ple_path;
+     bool dense_pack = false;   // no routed experts: none of the expert tiers, cache, pool or peers exist
+     {
+         std::string merr;
+@@ -78,6 +79,25 @@
+         if (!external_strata(model_file,"native_strata_trunk",srcs.experts))
+             return fatal_start_error(merr);
+         if (native_strata_trunk) {
++            const auto* pr=model_file.meta().get("native_strata_ple");
++            const auto* pp=pr?pr->get("path"):nullptr;
++            const auto* pn=pr?pr->get("bytes"):nullptr;
++            const auto* ph=pr?pr->get("sha256"):nullptr;
++            if(!pp||!pp->is_string()||!pn||pn->type!=basalt::core::Json::Type::Int||pn->neg||
++               !ph||!ph->is_string()||ph->s.size()!=64)
++                return fatal_start_error("native Strata: missing PLE binding");
++            native_ple_path=pp->s;
++            uint64_t ple_size=0;
++            if(!basalt::platform::file_size(native_ple_path,ple_size)||ple_size!=pn->u64())
++                return fatal_start_error("native Strata: PLE file size mismatch");
++            try {
++                basalt::GgufFile ple(native_ple_path);
++                const auto* pt=ple.find("per_layer_token_embd.weight");
++                if(!pt||pt->shape.size()!=2||pt->shape[0]!=128||pt->shape[1]!=160003086||
++                   pt->type!=20||pt->offset>ple_size-ple.data_start()||
++                   11520222192ull>ple_size-ple.data_start()-pt->offset)
++                    return fatal_start_error("native Strata: PLE tensor invalid");
++            } catch(const std::exception& e){return fatal_start_error(e.what());}
+             // First supported runtime uses a compact resident arena, not fixed
+             // device slots, mmap, or the resident complement's file-extent path.
+             if (o.mmap_experts || o.resident_cpu_experts || !o.shared_expert_arena.empty() ||
+@@ -359,7 +379,7 @@
+         // the source tensors hold the PLE table (a pack without per-layer embeddings has neither it nor the layer's weights)
+         try {
+             const basalt::GgufModel model(o.native_shards);
+-            if (model.find("per_layer_token_embd.weight") == nullptr && model.find("blk.1.ple_key.weight") != nullptr) {
++            if (native_ple_path.empty() && model.find("per_layer_token_embd.weight") == nullptr && model.find("blk.1.ple_key.weight") != nullptr) {
+                 basalt::log::error("basalt generate", "%s has no per_layer_token_embd.weight", o.model.c_str());
+                 return 2;
+             }
+--- a/src/models/qwen4exp/load/vision.cpp
++++ b/src/models/qwen4exp/load/vision.cpp
+@@ -55,7 +55,14 @@
+             pio.keepalive_window_s = 60.0;
+             if (pio.mode != basalt::kernels::PleIo::Direct) pio.keepalive_ms = 0;
+         }
+-        if (!ple_table.open(o.model, err, pio)) {
++        std::string ple_path=o.model;
++        if(const auto* pr=context.model_file->meta().get("native_strata_ple")){
++            const auto* p=pr->get("path");
++            if(!p||!p->is_string())return fatal_start_error("native Strata: missing PLE path");
++            ple_path=p->s;
++            basalt::log::info("basalt ple","native external table: %s",ple_path.c_str());
++        }
++        if (!ple_table.open(ple_path, err, pio)) {
+             return fatal_start_error(err);
+         }
+         // a token's sixteen rows are one hidden-wide vector: the table's row width is the model's (n_embd / 16)
+@@ -69,7 +76,7 @@
+             // --ple-io direct's random reads (up to --ple-inflight at once) are for SSDs; a rotational disk can take
+             // longer than the stall watchdog's limit for one prompt chunk's rows.  Recommended, not forced.
+             std::string dev;
+-            if (basalt::platform::disk_rotational(o.model, dev) == 1)
++            if (basalt::platform::disk_rotational(ple_path, dev) == 1)
+                 basalt::log::warn("basalt generate", "the n-gram table (%s) is on a rotational disk (%s): "
+                                      "--ple-io direct reads it at random and can stall a prompt for minutes. "
+                                      "--ple-io ram (it then needs RAM for the table) or the model on an SSD is "

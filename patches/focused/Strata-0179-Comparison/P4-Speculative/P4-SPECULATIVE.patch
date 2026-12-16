@@ -1,0 +1,511 @@
+--- a/include/basalt/models/qwen4exp/kernels/ngram.hpp
++++ b/include/basalt/models/qwen4exp/kernels/ngram.hpp
+@@ -208,6 +208,11 @@
+     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not
+     /// while a single-token `issue` is pending.  The mapped mode gathers row by row.
+     bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
++    // A3B's IQ4_NL rows are 4 x 18 bytes. Preserve the existing batch
++    // reader/prefetch tickets; return compact bytes in token/head order.
++    bool compact_iq4_ready() const;
++    bool gather_compact_iq4(const uint32_t* rows,size_t n_tokens,uint8_t* out,std::string& err);
++
+     /// Same result as `gather_batch`, but it issues and collects only its own request: it never touches the
+     /// prefetch ring or the single-token slot, so a prompt read on another thread cannot collect, or wait on,
+     /// the decode path's prefetches. Safe to call concurrently with the decode path's methods.
+--- a/include/basalt/models/qwen4exp/kernels/ple_dev.hpp
++++ b/include/basalt/models/qwen4exp/kernels/ple_dev.hpp
+@@ -30,4 +30,8 @@
+ /// predecessors are prev2 (oldest first) followed by tokens[0 .. t).
+ void ple_dev_gather(const PleDev& d, const int32_t* tokens, const int32_t* prev2, int T, float* out, void* stream);
+ 
++// Mapped compact IQ4_NL [T][16][72 bytes] to FP32 [T][2048].
++// Called only after the existing host-row publication fence; no allocation.
++void ple_compact_iq4_a3b(const uint8_t* raw,int T,float* out,void* stream);
++
+ }  // namespace basalt::kernels
+--- a/include/basalt/spec/draft_policy.hpp
++++ b/include/basalt/spec/draft_policy.hpp
+@@ -69,6 +69,12 @@
+ 
+     /// A drafter with stated chances: the window (1 + up to `n` drafts) with the most expected tokens per ms.
+     int window(const float* chance, int n) const;
++    // SpecMoEOff-inspired adaptive limit for a neural draft window that has
++    // already passed its own confidence rule. cap includes the anchor.
++    // Measured round cost uses the existing context-sensitive cost model;
++    // no second latency estimate and no timing in reproducible mode.
++    int dynamic_window(const float* chance, int n, int cap);
++    double dynamic_acceptance() const { return dyn_alpha_; }
+     /// Whether window(chance, n) can hold draft `j` (from 0) when only the chances of drafts 0..j are known: the later
+     /// ones are taken at the best rate a stated chance can have. False means every window of those drafts leaves draft j
+     /// out, so a drafter that makes its drafts in turn can stop before it.
+@@ -108,6 +114,8 @@
+     std::array<double, kMaxT + 1> base_{}, base_n_{};      // by window size; rounds behind it
+     std::array<long, kMaxT + 1> seen_{};                   // the round each size was last measured
+     long round_ = 0;
++    double dyn_alpha_ = 0.70;
++    int dyn_observations_ = 0, dyn_dwell_ = 0, dyn_t_ = 0;
+     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
+     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
+     std::array<double, kChanceBins> c_ok_{}, c_n_{};       // drafter drafts accepted / tested, by stated chance, decayed
+--- a/src/models/qwen4exp/decode/verify/execution.cpp
++++ b/src/models/qwen4exp/decode/verify/execution.cpp
+@@ -1,3 +1,4 @@
++#include "sm86_ple_compact.hpp"
+ #include "basalt/core/device_copy.hpp"
+ #include "basalt/core/diag.hpp"
+ #include "common.hpp"
+@@ -248,7 +249,7 @@
+     if (ar_on()) {
+         if (do_ple) {
+             const Clock::time_point tp = Clock::now();
+-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
++            if (!gather_verify_ple(ss.ple.table,ple_rows,T,h_ple_,ple_dev_==nullptr && (T>=1 && T<=8 && compact_ple_on(ss.ple.table)),err)) {
+                 release_gpu_waits(5000);
+                 (void) peer_released();
+                 return false;
+@@ -261,7 +262,7 @@
+     const bool ple_early = (ple_side_[ar_off_ ? 1 : 0] || lb_ == 1) && do_ple;
+     if (ple_early) {
+         const Clock::time_point tp = Clock::now();
+-        if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
++        if (!gather_verify_ple(ss.ple.table,ple_rows,T,h_ple_,ple_dev_==nullptr && (T>=1 && T<=8 && compact_ple_on(ss.ple.table)),err)) {
+             release_gpu_waits(5000);
+             (void) peer_released();
+             return false;
+@@ -367,7 +368,7 @@
+         // MtpDrafter::draft and Layer 0's attention + router + expert execution!
+         if (k == 0 && do_ple && !ple_early) {
+             const Clock::time_point tp = Clock::now();
+-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
++            if (!gather_verify_ple(ss.ple.table,ple_rows,T,h_ple_,ple_dev_==nullptr && (T>=1 && T<=8 && compact_ple_on(ss.ple.table)),err)) {
+                 release_gpu_waits(5000);
+                 (void) peer_released();
+                 return -1;
+--- a/src/models/qwen4exp/decode/verify/record_inputs.cpp
++++ b/src/models/qwen4exp/decode/verify/record_inputs.cpp
+@@ -1,3 +1,4 @@
++#include "sm86_ple_compact.hpp"
+ #include "common.hpp"
+ #include "record.hpp"
+ #include "expert_plan.hpp"
+@@ -27,6 +28,9 @@
+             ple_dev_gather(*v_.ple_dev_, v_.tok_, v_.m_pprev_, (int) T, v_.ple_, v_.ple_s_);
+         } else {
+             wait_flag_ge(v_.m_flag_ + 8, 1, v_.ple_s_);
++            if((T>=1 && T<=8 && compact_ple_on(ss.ple.table)))
++                ple_compact_iq4_a3b(reinterpret_cast<const uint8_t*>(v_.m_ple_),T,v_.ple_,v_.ple_s_);
++            else
+             copy_from_mapped(v_.ple_, v_.m_ple_, (int64_t) T * N, v_.ple_s_);
+         }
+         bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.key_bf16, v_.ple_key_, HC * N, N, HC * N, T, v_.ple_s_);
+--- a/src/models/qwen4exp/decode/verify/record_layer.cpp
++++ b/src/models/qwen4exp/decode/verify/record_layer.cpp
+@@ -1,3 +1,4 @@
++#include "sm86_ple_compact.hpp"
+ #include "common.hpp"
+ #include "record.hpp"
+ #include "expert_plan.hpp"
+@@ -81,6 +82,9 @@
+             } else if (v_.ar_on() || dm) {
+                 wait_flag_ge(v_.m_flag_, 1, cs);
+             }
++            if(!v_.batch_rec_ && v_.ple_dev_==nullptr && (T>=1 && T<=8 && compact_ple_on(ss.ple.table)))
++                ple_compact_iq4_a3b(reinterpret_cast<const uint8_t*>(v_.m_ple_),T,v_.ple_,cs);
++            else
+             copy_from_mapped(v_.ple_, v_.m_ple_, (int64_t) T * N, cs);
+         }
+         // the rows' write, post-ops, history advance and snapshots in two launches, the value projection on the side
+--- /dev/null
++++ b/src/models/qwen4exp/decode/verify/sm86_ple_compact.hpp
+@@ -0,0 +1,18 @@
++#pragma once
++#include "basalt/core/diag.hpp"
++#include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
++namespace basalt::core::verify_detail {
++inline bool compact_ple_on(const basalt::kernels::PleTable* table) {
++#if BASALT_CUDA_CC == 86
++    return table && basalt::core::exp_flag("sm86_ple_compact",0)==1 &&
++           table->compact_iq4_ready();
++#else
++    (void)table;return false;
++#endif
++}
++inline bool gather_verify_ple(basalt::kernels::PleTable* table,const uint32_t* rows,
++    int T,float* host,bool compact,std::string& err) {
++    return compact ? table->gather_compact_iq4(rows,(size_t)T,reinterpret_cast<uint8_t*>(host),err)
++                   : table->gather_batch(rows,(size_t)T,host,err);
++}
++}
+--- a/src/models/qwen4exp/kernels/ngram.cpp
++++ b/src/models/qwen4exp/kernels/ngram.cpp
+@@ -713,6 +713,58 @@
+     return gather_rows(rows, n_tokens, out, err);
+ }
+ 
++
++bool PleTable::compact_iq4_ready() const {
++    return is_open() && impl_->fmt==PleFormat::IQ4_NL && impl_->hd==128 && impl_->rb==72;
++}
++
++bool PleTable::gather_compact_iq4(const uint32_t* rows,size_t n_tokens,uint8_t* out,std::string& err) {
++    if(!compact_iq4_ready() || !rows || !out || n_tokens==0 ||
++       n_tokens>Impl::kMaxPrefetch) {
++        err="PLE compact: unsupported layout or window";
++        return false;
++    }
++    const size_t n=n_tokens*PLE_N_HEADS;
++    if(impl_->mode!=PleIo::Direct) {
++        if(impl_->pending){err="PLE compact: single-token issue pending";return false;}
++        if(!impl_->data){err="PLE compact: missing mapped table";return false;}
++        for(size_t i=0;i<n;++i) {
++            uint8_t* dst=out+i*72;
++            if(rows[i]>=impl_->n_rows) {
++                for(int b=0;b<4;++b) {
++                    dst[b*18]=dst[b*18+1]=0;
++                    std::memset(dst+b*18+2,0x88,16);
++                }
++            }
++            else std::memcpy(dst,impl_->data+(size_t)rows[i]*72,72);
++        }
++    } else {
++        basalt::ngram::PleReader::Ticket claimed[Impl::kMaxPrefetch];
++        size_t n_claimed=0;
++        {
++            std::lock_guard<std::mutex> lk(impl_->ring_mu);
++            if(impl_->pending){err="PLE compact: single-token issue pending";return false;}
++            if(impl_->n_prefetch>=n_tokens &&
++               std::memcmp(impl_->prefetch_keys,rows,n*sizeof(uint32_t))==0) {
++                n_claimed=impl_->n_tickets;
++                std::memcpy(claimed,impl_->prefetch_tickets,n_claimed*sizeof(claimed[0]));
++                impl_->n_prefetch=impl_->n_tickets=0;
++            }
++        }
++        if(n_claimed>0) {
++            bool ok=true;
++            for(size_t i=0;i<n_claimed;++i)ok=impl_->reader.collect(claimed[i],err)&&ok;
++            if(!ok)return false;
++            std::memcpy(out,impl_->prefetch_raw,n*72);
++        } else {
++            wait_prefetches();
++            if(!impl_->reader.collect(impl_->reader.issue(rows,n,out),err))return false;
++        }
++    }
++    impl_->bytes_read+=(uint64_t)n*72;
++    return true;
++}
++
+ void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_delay_us(us); }
+ void PleTable::rearm_keepalive() { impl_->reader.rearm_keepalive(); }
+ 
+--- a/src/models/qwen4exp/kernels/ple_dev.cu
++++ b/src/models/qwen4exp/kernels/ple_dev.cu
+@@ -162,4 +162,28 @@
+     if (e != cudaSuccess) throw std::runtime_error(std::string("ple_dev_gather: ") + cudaGetErrorString(e));
+ }
+ 
++
++namespace {
++// Load each 72-byte mapped row once into shared memory. The scale and
++// nibble arithmetic is the existing device PLE gather's arithmetic.
++__global__ void __launch_bounds__(128) ple_compact_iq4_kernel(
++    const uint8_t* __restrict__ raw,float* __restrict__ out) {
++    __shared__ uint8_t row[72];
++    const int r=blockIdx.x,i=threadIdx.x;
++    if(i<72)row[i]=((const volatile uint8_t*)raw)[(size_t)r*72+i];
++    __syncthreads();
++    const uint8_t* blk=row+(i/32)*18;
++    const int j=i%32;
++    const float sc=f32_from_f16((uint16_t)(blk[0]|(blk[1]<<8)));
++    const uint8_t q=blk[2+(j&15)];
++    out[(size_t)r*128+i]=__fmul_rn(sc,(float)kIq4NlDev[j<16?(q&15):(q>>4)]);
++}
++}
++void ple_compact_iq4_a3b(const uint8_t* raw,int T,float* out,void* stream) {
++    if(!raw||!out||T<1||T>8)throw std::invalid_argument("PLE compact: invalid window");
++    ple_compact_iq4_kernel<<<T*16,128,0,(cudaStream_t)stream>>>(raw,out);
++    const auto e=cudaGetLastError();
++    if(e!=cudaSuccess)throw std::runtime_error(std::string("PLE compact: ")+cudaGetErrorString(e));
++}
++
+ }  // namespace basalt::kernels
+--- a/src/program/serve/batch_round.cpp
++++ b/src/program/serve/batch_round.cpp
+@@ -86,6 +86,8 @@
+     const int own = s.own_window(sl.dprob, sl.n_dr);
+     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
+     w.T = std::max(1, std::min(is_tree ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
++    if(lone_round && own>0 && !is_tree && basalt::core::exp_flag("sm86_dyn_draft_k",0)==1)
++        w.T=bpolicy->dynamic_window(sl.dprob,sl.n_dr,std::min(own,most));
+     w.from_sfx = false;
+     w.from_grammar = false;
+     w.n_neural = 0;
+--- a/src/program/serve/session_engine.cpp
++++ b/src/program/serve/session_engine.cpp
+@@ -1388,7 +1388,12 @@
+     int draft_window() {
+         if (n_draft_ > 0 && conf_[0] > 1.5f)
+             return (int) std::max<int64_t>(1, std::min<int64_t>(n_draft_ + 1, most_rows()));
+-        const int T = rt_.policy->window(conf_.data(), n_draft_);
++        int T = rt_.policy->window(conf_.data(), n_draft_);
++        if(basalt::core::exp_flag("sm86_dyn_draft_k",0)==1) {
++            const int own=rt_.session().own_window(conf_.data(),n_draft_);
++            if(own>0) T=rt_.policy->dynamic_window(conf_.data(),n_draft_,
++                (int)std::min<int64_t>({own,max_window(),most_rows()}));
++        }
+         return (int) std::max<int64_t>(1, std::min<int64_t>(T, most_rows()));
+     }
+     // the context's end, or a position the session changes state at (window_limit)
+@@ -1408,7 +1413,9 @@
+         const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
+         const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
+         if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
+-        const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match)
++        const bool dyn=basalt::core::exp_flag("sm86_dyn_draft_k",0)==1 &&
++                       rt_.session().own_window(conf_.data(),n_draft_)>0;
++        const basalt::spec::DraftPolicy::Pick pk = (is_tree||dyn) ? rt_.policy->choose(T, k, sfx_match)
+                                                         : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
+         if (pk.lookup) {
+             T = std::min(pk.t, most);
+--- a/src/spec/draft_policy.cpp
++++ b/src/spec/draft_policy.cpp
+@@ -222,7 +222,61 @@
+     return best_t == j + 1 && unmeasured(j + 2) && joint >= kProbeChance;
+ }
+ 
++
++int DraftPolicy::dynamic_window(const float* chance,int n,int cap) {
++    // Device-staging on A3B allows at most 8 rows including the anchor.
++    const int most=std::max(1,std::min({n+1,cap,max_t_,8}));
++    if(!chance||most<=1)return 1;
++    auto rate=[&](int t) {
++        double e=1.,all=1.;
++        for(int i=0;i<t-1;++i) {
++            if(!std::isfinite(chance[i])||chance[i]<0.f||chance[i]>1.f)return -1.;
++            double q=chance_rate(chance[i]);
++            // Acceptance EMA is a weak prior, not a replacement for the
++            // calibrated per-confidence bins. No extra context penalty:
++            // cost_ms already follows the active context and expert tier.
++            if(dyn_observations_>=3)q=.75*q+.25*dyn_alpha_;
++            all*=q;e+=all;
++        }
++        const double cost=cost_ms(t);
++        return std::isfinite(cost)&&cost>0?e/cost:-1.;
++    };
++    int best=1;double best_rate=rate(1);
++    // Reference k in {2,3,4,6,8}; add 0/1 for low acceptance and include
++    // the actual cap (spec=6, or a temporarily shorter proposal).
++    for(int t=2;t<=most;++t) {
++        if(t!=most && t!=2 && t!=3 && t!=4 && t!=5 && t!=7)continue;
++        const double sc=rate(t);
++        if(sc>best_rate){best=t;best_rate=sc;}
++    }
++    if(dyn_t_==0){dyn_t_=best;dyn_dwell_=0;return best;}
++    const int current=std::min(dyn_t_,most);
++    const double cur_rate=rate(current);
++    if(cur_rate<=0. || (dyn_dwell_>=3 && best_rate>cur_rate*1.025)) {
++        dyn_t_=best;dyn_dwell_=0;
++        return best;
++    }
++    // A one-row policy must periodically test a promising draft to
++    // recover when the workload changes. The raw confidence cap still wins.
++    if(dyn_t_==1 && most>=2 && dyn_dwell_>=8 &&
++       std::isfinite(chance[0]) && chance[0]>=.70f && chance[0]<=1.f) {
++        dyn_dwell_=0;return 2;
++    }
++    // A short confidence-limited proposal is not evidence that the preferred
++    // width should be forgotten. Return a bounded window without resetting it.
++    return current;
++}
++
+ void DraftPolicy::observe_window(const float* chance, int t, int accepted, double round_ms) {
++    if(chance && t>1 && accepted>=0 && accepted<t) {
++        const int trials=std::min(t-1,accepted+1);
++        const double a=(double)accepted/trials;
++        const double w=dyn_observations_<5?.35:.15;
++        dyn_alpha_=std::clamp((1.-w)*dyn_alpha_+w*a,.05,.99);
++        ++dyn_observations_;
++
++    }
++    if(dyn_dwell_<8)++dyn_dwell_;
+     observe_chances(chance, t, accepted);
+     observe(false, t, accepted, 0, round_ms);
+ }
+--- a/tests/kernels/sampler_parity.cpp
++++ b/tests/kernels/sampler_parity.cpp
+@@ -1245,7 +1245,61 @@
+     return bad;
+ }
+ 
++
++// Strata's point-mass case is a special case of the native GPU p-q
++// sampler already in Basalt. The same row's p is uniform over four
++// tokens, one boosted before a frequency penalty. Verify its marginal
++// distribution and accepted-draft rate for inside/outside proposals.
++static int pointmass_parity() {
++    using namespace basalt::kernels;
++    constexpr int V=128,T=8,R=512;
++    float *lg=nullptr,*qp=nullptr;int *hist=nullptr,*out=nullptr,*draft=nullptr,*qi=nullptr;
++    check(cudaMalloc(&lg,T*V*4),"logits");check(cudaMalloc(&qp,T*4),"q_p");
++    check(cudaMalloc(&hist,T*4),"history");check(cudaMalloc(&out,T*4),"out");
++    check(cudaMalloc(&draft,T*4),"draft");check(cudaMalloc(&qi,T*4),"q_ids");
++    std::vector<float> h(T*V,-1000.f),q(T,1.f);
++    std::vector<int> hh(T,0),d(T),got(T);
++    for(int t=0;t<T;++t) {
++        for(int v=0;v<4;++v)h[t*V+v]=0.f;
++        h[t*V]=.25f;d[t]=t%2==0?0:127;
++    }
++    check(cudaMemcpy(lg,h.data(),h.size()*4,cudaMemcpyHostToDevice),"logits upload");
++    check(cudaMemcpy(qp,q.data(),q.size()*4,cudaMemcpyHostToDevice),"q upload");
++    check(cudaMemcpy(hist,hh.data(),hh.size()*4,cudaMemcpyHostToDevice),"history upload");
++    check(cudaMemcpy(draft,d.data(),d.size()*4,cudaMemcpyHostToDevice),"draft upload");
++    check(cudaMemcpy(qi,d.data(),d.size()*4,cudaMemcpyHostToDevice),"q ids upload");
++    int failures=0;
++    for(int split:{0,1,2,3}) {
++        SamplerParams p;p.top_k=split==3?0:4;p.top_p=1.f;p.min_p=.1f;p.temperature=.8f;
++        p.seed=860179;p.penalty_last_n=1;p.penalty_freq=.25f;
++        p.n_drawn=T;p.drafts=draft;p.q_ids=qi;p.q_p=qp;p.q_n=1;p.draw_drafts=true;
++        int counts[2][4]={};int invalid=0,accepted[2]={};
++        for(int r=0;r<R;++r) {
++            p.counter=(uint64_t)r*T;
++            sample_tokens_split(split,lg,T,V,hist,1,p,out,nullptr,0,nullptr,nullptr);
++            check(cudaMemcpy(got.data(),out,T*4,cudaMemcpyDeviceToHost),"pointmass sample");
++            for(int t=0;t<T;++t) {
++                int v=got[t],group=t%2;
++                if(v<0||v>=4)++invalid;else ++counts[group][v];
++                accepted[group]+=v==d[t];
++            }
++        }
++        bool ok=invalid==0 && accepted[1]==0;
++        const double n=R*T/2.;
++        for(int g=0;g<2;++g)for(int v=0;v<4;++v)
++            ok &= std::fabs(counts[g][v]/n-.25)<.055;
++        ok &= std::fabs(accepted[0]/n-.25)<.055;
++        failures+=!ok;
++        std::printf("pointmass GPU split %d: %s accepted %.4f, outside %d\n",
++            split,ok?"PASS":"FAIL",accepted[0]/n,accepted[1]);
++    }
++    for(void* p:{(void*)lg,(void*)qp,(void*)hist,(void*)out,(void*)draft,(void*)qi})cudaFree(p);
++    return failures?1:0;
++}
++
+ int main(int argc, char** argv) {
++    if(argc==2 && std::strcmp(argv[1],"--pointmass")==0)return pointmass_parity();
++
+     bool selftest = false, bench = false, split = false, drawn = false, dist = false;
+     for (int i = 1; i < argc; ++i) {
+         if (std::string(argv[i]) == "--dist") dist = true;
+--- a/tests/models/qwen4exp/kernels/ple_dev_parity.cpp
++++ b/tests/models/qwen4exp/kernels/ple_dev_parity.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ // ple_dev_parity PACK [N]: the device PLE gather (ple_dev.hpp) against PleTable::gather_batch, bit for bit, for N
+ // random windows of 1 to 8 tokens - predecessors absent, EOS in the history and out-of-vocabulary ids included.
+ #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
+@@ -13,7 +14,72 @@
+ 
+ using namespace basalt::kernels;
+ 
++
++static int compact_parity(const char* pack,bool direct,int rounds) {
++    auto ck=[](cudaError_t e,const char* why) {
++        if(e!=cudaSuccess){std::fprintf(stderr,"%s: %s\n",why,cudaGetErrorString(e));std::exit(2);}
++    };
++    basalt::core::ModelFile mf;
++    std::string err;
++    if(!mf.open(pack,err)||!mf.load_meta(err)||!mf.register_gguf_view(err)){
++        std::fprintf(stderr,"%s\n",err.c_str());return 2;
++    }
++    PleConsts c;
++    err=ple_consts_from_meta(basalt::GgufFile(pack),c);
++    if(!err.empty()){std::fprintf(stderr,"%s\n",err.c_str());return 2;}
++    PleTable table;PleIoOptions io;io.mode=direct?PleIo::Direct:PleIo::Mmap;
++    io.lock=false;io.consts=c;
++    if(!table.open(pack,err,io)||!table.compact_iq4_ready()){
++        std::fprintf(stderr,"compact IQ4_NL A3B table required: %s\n",err.c_str());return 2;
++    }
++    uint8_t *raw=nullptr,*mapped=nullptr;float* out=nullptr;
++    ck(cudaHostAlloc((void**)&raw,8*16*72,cudaHostAllocMapped),"mapped raw");
++    ck(cudaHostGetDevicePointer((void**)&mapped,raw,0),"mapped alias");
++    ck(cudaMalloc((void**)&out,8*2048*4),"device out");
++    cudaStream_t cs;ck(cudaStreamCreateWithFlags(&cs,cudaStreamNonBlocking),"stream");
++    cudaGraph_t graphs[9]={};cudaGraphExec_t execs[9]={};
++    for(int T=1;T<=8;++T) {
++        ck(cudaStreamBeginCapture(cs,cudaStreamCaptureModeThreadLocal),"capture");
++        ple_compact_iq4_a3b(mapped,T,out,cs);
++        ck(cudaStreamEndCapture(cs,&graphs[T]),"end capture");
++        ck(cudaGraphInstantiate(&execs[T],graphs[T],0),"instantiate");
++    }
++    std::mt19937 rng(86);int bad=0;
++    for(int w=0;w<rounds;++w) {
++        int T=1+w%8;
++        int32_t prev[2]={w%3==0?c.eos:-1,(int32_t)(rng()%248320)};
++        std::vector<uint32_t> rows(T*16);
++        for(int i=0;i<T;++i) {
++            int32_t tok=(w+i)%7==0?c.eos:(int32_t)(rng()%248320);
++            ngram_rows(&tok,prev,1,c,rows.data()+i*16);
++            prev[0]=prev[1];prev[1]=tok;
++        }
++        // Out-of-range and duplicates exercise zero-fill and dedup.
++        if(w%4==0)rows[0]=0xffffffffu;
++        if(w%5==0)rows[1]=rows[2];
++        std::vector<float> want(T*2048),got(T*2048);
++        table.prefetch_batch(rows.data(),T);
++        if(!table.gather_batch(rows.data(),T,want.data(),err)){std::fprintf(stderr,"%s\n",err.c_str());return 2;}
++        table.prefetch_batch(rows.data(),T);
++        if(!table.gather_compact_iq4(rows.data(),T,raw,err)){std::fprintf(stderr,"%s\n",err.c_str());return 2;}
++        ple_compact_iq4_a3b(mapped,T,out,cs);
++        ck(cudaStreamSynchronize(cs),"direct kernel");
++        ck(cudaMemcpy(got.data(),out,got.size()*4,cudaMemcpyDeviceToHost),"download");
++        bad+=std::memcmp(want.data(),got.data(),got.size()*4)!=0;
++        ck(cudaGraphLaunch(execs[T],cs),"replay");
++        ck(cudaStreamSynchronize(cs),"replay sync");
++        ck(cudaMemcpy(got.data(),out,got.size()*4,cudaMemcpyDeviceToHost),"download graph");
++        bad+=std::memcmp(want.data(),got.data(),got.size()*4)!=0;
++    }
++    for(int T=1;T<=8;++T){cudaGraphExecDestroy(execs[T]);cudaGraphDestroy(graphs[T]);}
++    cudaStreamDestroy(cs);cudaFree(out);cudaFreeHost(raw);
++    std::printf("PLE compact %s: %d/%d failures\n",direct?"Direct":"Mmap",bad,2*rounds);
++    return bad?1:0;
++}
+ int main(int argc, char** argv) {
++    if(argc>=3 && (std::strcmp(argv[2],"--compact")==0 || std::strcmp(argv[2],"--compact-direct")==0))
++        return compact_parity(argv[1],std::strcmp(argv[2],"--compact-direct")==0,argc>3?std::atoi(argv[3]):64);
++
+     if (argc < 2) { std::fprintf(stderr, "usage: ple_dev_parity PACK [N]\n"); return 2; }
+     const int n_win = argc > 2 ? std::atoi(argv[2]) : 2000;
+     basalt::core::ModelFile mf;   // a pack registers its tensors and metadata as the GGUF view the loaders read
+--- a/tests/spec/draft_policy_test.cpp
++++ b/tests/spec/draft_policy_test.cpp
+@@ -256,6 +256,32 @@
+               "observe_cost: learns flat resident cost curve across early windows");
+         check(p.chance_rate(0.05f) == q0, "observe_cost: leaves drafter confidence bins untouched");
+     }
++
++    {
++        DraftPolicy high(8,.03,false,0.), low(8,.03,false,1.);
++        const float q[7]={.99f,.99f,.99f,.99f,.99f,.99f,.99f};
++        const float l[7]={.1f,.1f,.1f,.1f,.1f,.1f,.1f};
++        for(int i=0;i<30;++i) {
++            high.observe_window(q,6,5,12.);
++            low.observe_window(l,4,0,20.);
++        }
++        const int hi=high.dynamic_window(q,7,8),lo=low.dynamic_window(l,7,8);
++        check(hi>lo && low.dynamic_acceptance()<high.dynamic_acceptance(),"dynamic K: high vs low acceptance");
++        for(int cap=0;cap<=8;++cap) {
++            int t=high.dynamic_window(q,7,cap);
++            check(t>=1&&t<=std::max(1,cap),"dynamic K: respects actual cap including short tail");
++        }
++        const float invalid[2]={-1.f,1.f};
++        check(high.dynamic_window(invalid,2,3)==1,"dynamic K: invalid confidence");
++        DraftPolicy a(8,.03,false,0.),b(8,.03,false,0.);
++        bool same=true;
++        for(int i=0;i<30;++i) {
++            a.observe_window(q,6,i%6,2.);
++            b.observe_window(q,6,i%6,100.);
++            same &= a.dynamic_window(q,7,8)==b.dynamic_window(q,7,8);
++        }
++        check(same,"dynamic K: untimed reproducibility");
++    }
+     std::printf(g_fail ? "FAIL\n" : "PASS\n");
+     return g_fail ? 1 : 0;
+ }

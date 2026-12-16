@@ -1,0 +1,2906 @@
+{
+  "ampere_base": "a9e0d930aff45fe4e0ab9fe926a65cf43d31ea84",
+  "original_basalt_base": "fc721dec25adfb0ea7fb1dcbc2bd05c6508599af",
+  "local_snapshot": "125a5dd7a36b304b4821ac288ce7b68195cb4606",
+  "local_dirty_count": 37,
+  "review_patches": [
+    {
+      "path": "patches/ampere-review/02-expert-staging.patch",
+      "files": 16,
+      "sha256": "1ec8ac6bab58868f4acd15e8f24602b27a45762c5b65440c2b93bcc06269d111",
+      "base": "a9e0d930aff45fe4e0ab9fe926a65cf43d31ea84",
+      "check": "passed"
+    },
+    {
+      "path": "patches/ampere-review/03-prefill-cuda.patch",
+      "files": 40,
+      "sha256": "58aad7761815ca9ff3deecbcb9b9618ee07b075746e8fad0a7b3226a0642e9ad",
+      "base": "a9e0d930aff45fe4e0ab9fe926a65cf43d31ea84",
+      "check": "passed"
+    },
+    {
+      "path": "patches/ampere-review/04-attention-kv.patch",
+      "files": 16,
+      "sha256": "b71eb5691d2ccb9a3e3bc2efcfc9acb2c195da64ecec918658342709102094cb",
+      "base": "a9e0d930aff45fe4e0ab9fe926a65cf43d31ea84",
+      "check": "passed"
+    },
+    {
+      "path": "patches/ampere-review/05-speculation.patch",
+      "files": 12,
+      "sha256": "a5e2f9947568b58143f57cda7a35d4e53d7385f19c0d1e21d82df5218e4aa749",
+      "base": "a9e0d930aff45fe4e0ab9fe926a65cf43d31ea84",
+      "check": "passed"
+    },
+    {
+      "path": "patches/ampere-review/06-format-compatibility.patch",
+      "files": 68,
+      "sha256": "42d2744032e042e7782ea9edbc314bed3b651720ddb2ee3d961a6a229751f862",
+      "base": "a9e0d930aff45fe4e0ab9fe926a65cf43d31ea84",
+      "check": "passed"
+    },
+    {
+      "path": "patches/ampere-review/07-memory-runtime.patch",
+      "files": 17,
+      "sha256": "15c23d78ebdac0d7993f2c4e11ddf8c13d83d4cc07d1fb4d6632ffc5b59e2b43",
+      "base": "a9e0d930aff45fe4e0ab9fe926a65cf43d31ea84",
+      "check": "passed"
+    },
+    {
+      "path": "patches/ampere-review/08-integration.patch",
+      "files": 5,
+      "sha256": "4e5740a8e0a18a79c2296c9d415bd7946f52ea014fb376ac864ded9e0a368cc6",
+      "base": "a9e0d930aff45fe4e0ab9fe926a65cf43d31ea84",
+      "check": "passed"
+    },
+    {
+      "path": "patches/ampere-review/09-test-source.patch",
+      "files": 11,
+      "sha256": "5df938cd6b9539cee806cb732905fbb7a787769339d2d18612763c4ad4f35fc4",
+      "base": "a9e0d930aff45fe4e0ab9fe926a65cf43d31ea84",
+      "check": "passed"
+    },
+    {
+      "path": "patches/ampere-review/10-shared-kernels.patch",
+      "files": 23,
+      "sha256": "443d447c4eb231f9518726a502f74b2511d5519cfdfaca5c74944ada8f43a66c",
+      "base": "a9e0d930aff45fe4e0ab9fe926a65cf43d31ea84",
+      "check": "passed"
+    },
+    {
+      "path": "patches/manual-reference/01-build.patch",
+      "files": 2,
+      "sha256": "9bbe0dd2f1104d04ce63e0324edfd4bbf18dde1521f5eef64596f9e3469f9ed6",
+      "base": "fc721dec25adfb0ea7fb1dcbc2bd05c6508599af",
+      "check": "manual adaptation",
+      "original_base_textual_check": "passed"
+    },
+    {
+      "path": "patches/manual-reference/02-expert-staging.patch",
+      "files": 6,
+      "sha256": "f6a7203c8c0a4a967f7a9f8778a8a7dc3fa9933dc7a8c922b98ea6c010e7cbeb",
+      "base": "fc721dec25adfb0ea7fb1dcbc2bd05c6508599af",
+      "check": "manual adaptation",
+      "original_base_textual_check": "passed"
+    },
+    {
+      "path": "patches/manual-reference/03-prefill-cuda.patch",
+      "files": 14,
+      "sha256": "2e3040fdd53b409bc6893c75b915ee4356ab599cb037c652be66450d58c90301",
+      "base": "fc721dec25adfb0ea7fb1dcbc2bd05c6508599af",
+      "check": "manual adaptation",
+      "original_base_textual_check": "passed"
+    },
+    {
+      "path": "patches/manual-reference/04-attention-kv.patch",
+      "files": 2,
+      "sha256": "116793c5e6745cf54fcec87e55103eaab89ec2609e8bfedf47d50a6d3c607441",
+      "base": "fc721dec25adfb0ea7fb1dcbc2bd05c6508599af",
+      "check": "manual adaptation",
+      "original_base_textual_check": "passed"
+    },
+    {
+      "path": "patches/manual-reference/05-speculation.patch",
+      "files": 1,
+      "sha256": "96e5c05649b196b327fbafa1630acb306fc5d90f52fe769f06b25fd01ea042ba",
+      "base": "fc721dec25adfb0ea7fb1dcbc2bd05c6508599af",
+      "check": "manual adaptation",
+      "original_base_textual_check": "passed"
+    },
+    {
+      "path": "patches/manual-reference/07-memory-runtime.patch",
+      "files": 3,
+      "sha256": "3b4cf01e59a43719b654489c013a812b48ec91f37f98ef42a7aa58e103354ce3",
+      "base": "fc721dec25adfb0ea7fb1dcbc2bd05c6508599af",
+      "check": "manual adaptation",
+      "original_base_textual_check": "passed"
+    },
+    {
+      "path": "patches/manual-reference/09-test-source.patch",
+      "files": 1,
+      "sha256": "d41892c7ccf1e1add5f51ea7bee7669420befd3188fd13b8b8995403c183eac4",
+      "base": "fc721dec25adfb0ea7fb1dcbc2bd05c6508599af",
+      "check": "manual adaptation",
+      "original_base_textual_check": "passed"
+    },
+    {
+      "path": "patches/manual-reference/10-shared-kernels.patch",
+      "files": 23,
+      "sha256": "b6854af342eb4c30a8fac91f332f824e8b2cf96ef354477180eceac88ded0cfd",
+      "base": "fc721dec25adfb0ea7fb1dcbc2bd05c6508599af",
+      "check": "manual adaptation",
+      "original_base_textual_check": "passed"
+    }
+  ],
+  "focused_patches": [
+    {
+      "path": "patches/focused/P2-FP8-Prefill/P2-SM86-FP8-PREFILL.patch",
+      "sha256": "b7c2434f0e9a827cd6cdf33cb1ab6deaff998895f256725e514aab5bd0f1fe9a",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/P3-FP8-A8-GEMM/P3-SM86-FP8-A8.patch",
+      "sha256": "a7723e317e346d7ef5801e4f383a31fc24e66588d3707e354b94099037e8531c",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/P4-NVFP4/P4-SM86-NVFP4.patch",
+      "sha256": "ba4f3da58360d230a965b44827c2adf9b4325453a3bf6976161324732a1875ac",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/P5-Decode/Attention-K8V4/ATTENTION-K8V4.patch",
+      "sha256": "b3b64e8a1c71c9831d4491fd92715f0df00c41faee26be573bcb887f2f0ad6e0",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/P5-Decode/HC8-Fused-Router-256-8/HC8-FUSED-ROUTER-256-8.patch",
+      "sha256": "cd1a4ce0b3760d6f894543f3c41183385c60a4af5fafdbf46d3b22051c43dc91",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/P5-Decode/HC8-Paired-Down/HC8-PAIR-DOWN.patch",
+      "sha256": "65156909a7eb9b2cf869df39c3f517d7fe5be0573f2d71c1057c505555e23a8c",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/P5-Decode/IQ-Grouped-A3B/IQ-GROUPED-A3B.patch",
+      "sha256": "ae7c17e4acd48d68ba22a69e65c58878a846a85e869db7d7dbd6192b53bf6488",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/P5-Decode/P5-SM86-IQ-STAGING.patch",
+      "sha256": "bece95a41fd5f5c6ff660a1ea84e7c5fde84da95cf5f6e1770c54a8c7cdaf305",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/P5-Decode/PCIe-Fused-Copy-Rebase/PCIE-FUSED-COPY-REBASE.patch",
+      "sha256": "d15aa3c2c4e02e616486e2c1d7eddb0e2589a0f68203876c85b009de6398f358",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/P5-Decode/QSA-Quad-Projection/QSA-QUAD-PROJECTION.patch",
+      "sha256": "1a125ea100e4cb454b9620287c770cc365a7d3b6bf6456dbbe17bc906273014d",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/Strata-0179-Comparison/P1-Offload/P1-MORE-ASYNC.patch",
+      "sha256": "a4797cfa5771329e7cd1ba0f77451403fd2b46b9550bde5334ff314732a570ff",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/Strata-0179-Comparison/P10-Hardware-Auto/P10-HARDWARE-AUTO.patch",
+      "sha256": "c908f60f498fd1e910ea41d4b43e44cfbc4076a405b6bfcf8883a7f67c8b6b40",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/Strata-0179-Comparison/P13-PR2655-Swift/PR2655.patch",
+      "sha256": "9d1cc01911015f53680e0c9e5c57e95dac5a5f8679ae9cb5a7fc82845c8131bf",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/Strata-0179-Comparison/P2-MonoMoE/P2-MONOMOE-SWAPAB.patch",
+      "sha256": "4f84e9475bdf5dd6e486d7b7f971a4feed6914d61093a8429f869d484f11cdd7",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/Strata-0179-Comparison/P3-Attention/P3-ATTENTION.patch",
+      "sha256": "8686f886ed732fa2c1c0867c0d5930bc9126f50592717ef87f26205e705ce943",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/Strata-0179-Comparison/P4-Speculative/P4-SPECULATIVE.patch",
+      "sha256": "ff5504636a1f9568f627e19bf6bee56af2820aad784e6e6bf8aa8c41977d6024",
+      "direct_check": true
+    },
+    {
+      "path": "patches/focused/Strata-0179-Comparison/P5-Prefill/P5-PREFILL.patch",
+      "sha256": "63054fff06642094a35f8b49666aa93f392b5c25677a7341dd74b321c3c5ff07",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/Strata-0179-Comparison/P6-Compatibility/P6-COMPATIBILITY.patch",
+      "sha256": "8f4f429a4dc8b83de8f1a7446bf0c58776ead1bcedd7a373eb8b4e443976e97a",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/Strata-0179-Comparison/P8-Native-Strata/P8-External-PLE/external-ple.patch",
+      "sha256": "506cce87d569005c5e3cf08f0ecd8276781c8f4bc4f8382d0d1d21757871e353",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/Strata-0179-Comparison/P8-Native-Strata/P8.1.patch",
+      "sha256": "32dd410aca38476f59ff05352c9936a51188582f409d3bea593fb190af08248a",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/Strata-0179-Comparison/P8-Native-Strata/P8.2-P8.4-Runtime/runtime.patch",
+      "sha256": "35b8d8a7d3b7c58cb151a3d4cb835c9f98ce76b8288193474e46bf4902bcfac5",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/Strata-0179-Comparison/P8-Native-Strata/P8.3-P8.5-Companion/companion.patch",
+      "sha256": "c0bd23bd8ec823a861985ca00e8601b0fd26ceb1ce01eb70e75581377cd1f1e9",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/Strata-0179-Comparison/P8-Native-Strata/P8.5-Direct-Launch/direct-launch.patch",
+      "sha256": "066437f62e5c318487f6e77da8ad4d1f8af64c42cedabee1b7d0260956e14eaf",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/Strata-0179-Comparison/P8-Native-Strata/P8.6-Native-Dense/Logical-Sections/logical-sections.patch",
+      "sha256": "6896924b3d8501da1a314a4ab2607d5fe1bc35b7411e566b236370bc6d6687ef",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/Strata-0179-Comparison/P8-Native-Strata/P8.6-Native-Dense/MTP/native-mtp-dense.patch",
+      "sha256": "00d69a86483907e48521a7fa8ed72349519662f7a87f7aa591c2b8eb66946025",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/Strata-0179-Comparison/P8-Native-Strata/P8.6-Native-Dense/loader.patch",
+      "sha256": "aa66309d9f08b5f706b4eb3f50765dc72d8889905eb30839476e1a8ec743d8de",
+      "direct_check": false
+    },
+    {
+      "path": "patches/focused/Strata-0179-Comparison/P9-Q4S-AVX2/P9-AVX2.patch",
+      "sha256": "da7888e93bc07231a654a3ef2cac9085fba60ce12cd117abf28cd8c70cb95bc7",
+      "direct_check": false
+    }
+  ],
+  "file_classification": [
+    [
+      "CMakeLists.txt",
+      "01-build",
+      "manual reference"
+    ],
+    [
+      "cmake/target_arch.cmake",
+      "01-build",
+      "manual reference"
+    ],
+    [
+      "compat/q4s/CMakeLists.txt",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/LICENSE",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/include/strata/artifact/strata_layout.hpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/include/strata/artifact/strata_reader.hpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/include/strata/core/q4s_header.hpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/include/strata/kernels/q4s_expert.hpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/src/artifact/strata_reader.cpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/src/kernels/cpu/q4s_avx2.cpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/src/kernels/cpu/q4s_cpu_kern.hpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/src/kernels/cuda/q4s_expert.cu",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/src/kernels/q4s_parity.cpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/src/q4lite/q4_codec.hpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/src/q4lite/q4_moe_cpu.hpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/src/q4lite/q4_moe_cpu_rdna23_kern.hpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/src/q4lite/q4_moe_cpu_scalar.cpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/LICENSE",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/common/allocations.h",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/common/bits.h",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/common/bitstream.h",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/common/compiler.h",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/common/cpu.h",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/common/debug.c",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/common/debug.h",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/common/entropy_common.c",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/common/error_private.c",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/common/error_private.h",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/common/fse.h",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/common/fse_decompress.c",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/common/huf.h",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/common/mem.h",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/common/portability_macros.h",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/common/xxhash.c",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/common/xxhash.h",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/common/zstd_common.c",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/common/zstd_deps.h",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/common/zstd_internal.h",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/common/zstd_trace.h",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/decompress/huf_decompress.c",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/decompress/zstd_ddict.c",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/decompress/zstd_ddict.h",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/decompress/zstd_decompress.c",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/decompress/zstd_decompress_block.c",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/decompress/zstd_decompress_block.h",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/decompress/zstd_decompress_internal.h",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/zstd.h",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/engine/third_party/zstd-dec/zstd_errors.h",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/q4s_avx2_dispatch.cpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/q4s_avx2_dispatch.hpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/q4s_blob_layout.hpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/q4s_blob_layout_test.cpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/q4s_bridge.cu",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/q4s_dense_source.cpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/q4s_dense_source.hpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/q4s_direct_source_test.cpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/q4s_export.cpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/q4s_native_index.cpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/q4s_source.cpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/q4s_source.hpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "compat/q4s/test_source.py",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/core/conversation_buffer.hpp",
+      "07-memory-runtime",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/core/model_file.hpp",
+      "07-memory-runtime",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/core/progress_wait.hpp",
+      "07-memory-runtime",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/core/virtual_reads.hpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/kernels/cpu/expert_layout.hpp",
+      "02-expert-staging",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/kernels/dense_ops.hpp",
+      "10-shared-kernels",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/kernels/fp8_ampere/fp8_gemm.cuh",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/kernels/fp8_ampere/gr_up_mix.cuh",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/kernels/gdn_window.hpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/kernels/narrow_bf16.cuh",
+      "10-shared-kernels",
+      "manual reference"
+    ],
+    [
+      "include/basalt/kernels/q4s_bridge.hpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/kernels/window_gemm.hpp",
+      "10-shared-kernels",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/models/qwen4exp/decode/dflash2.hpp",
+      "05-speculation",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/models/qwen4exp/decode/kv_arena.hpp",
+      "04-attention-kv",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/models/qwen4exp/decode/layer.hpp",
+      "10-shared-kernels",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/models/qwen4exp/decode/mtp.hpp",
+      "10-shared-kernels",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/models/qwen4exp/decode/sm86_iq_stage.hpp",
+      "02-expert-staging",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/models/qwen4exp/decode/verify.hpp",
+      "10-shared-kernels",
+      "manual reference"
+    ],
+    [
+      "include/basalt/models/qwen4exp/kernels/dec_moe.hpp",
+      "02-expert-staging",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/models/qwen4exp/kernels/dense_tc.hpp",
+      "10-shared-kernels",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/models/qwen4exp/kernels/fused_gr.hpp",
+      "10-shared-kernels",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/models/qwen4exp/kernels/native_ple_postops.hpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/models/qwen4exp/kernels/ngram.hpp",
+      "05-speculation",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/models/qwen4exp/kernels/ple_dev.hpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/models/qwen4exp/kernels/q6k_head.hpp",
+      "10-shared-kernels",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/models/qwen4exp/kernels/qsa_select.hpp",
+      "04-attention-kv",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/models/qwen4exp/kernels/qsa_ward_sm86.hpp",
+      "04-attention-kv",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/models/qwen4exp/options.hpp",
+      "10-shared-kernels",
+      "manual reference"
+    ],
+    [
+      "include/basalt/models/qwen4exp/prefill/gemm.hpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/models/qwen4exp/prefill/prefill.hpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/ngram/ple_reader.hpp",
+      "05-speculation",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/program/prefill_plan.hpp",
+      "08-integration",
+      "textually reconciled"
+    ],
+    [
+      "include/basalt/spec/draft_policy.hpp",
+      "05-speculation",
+      "textually reconciled"
+    ],
+    [
+      "serve/engine/process.py",
+      "08-integration",
+      "textually reconciled"
+    ],
+    [
+      "src/core/expert_source.cpp",
+      "02-expert-staging",
+      "textually reconciled"
+    ],
+    [
+      "src/core/host_range_lock.cpp",
+      "07-memory-runtime",
+      "manual reference"
+    ],
+    [
+      "src/core/loader.cpp",
+      "07-memory-runtime",
+      "textually reconciled"
+    ],
+    [
+      "src/core/model_file.cpp",
+      "07-memory-runtime",
+      "textually reconciled"
+    ],
+    [
+      "src/kernels/cpu/expert_layout.cpp",
+      "02-expert-staging",
+      "textually reconciled"
+    ],
+    [
+      "src/kernels/cpu/native_expert.cpp",
+      "02-expert-staging",
+      "textually reconciled"
+    ],
+    [
+      "src/kernels/cuda/dense_ops.cu",
+      "10-shared-kernels",
+      "manual reference"
+    ],
+    [
+      "src/kernels/cuda/expert_tile.cuh",
+      "02-expert-staging",
+      "manual reference"
+    ],
+    [
+      "src/kernels/cuda/fp4_cvt.cuh",
+      "03-prefill-cuda",
+      "manual reference"
+    ],
+    [
+      "src/kernels/cuda/fp8_gemm.cu",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/kernels/cuda/gdn_prompt.cu",
+      "03-prefill-cuda",
+      "manual reference"
+    ],
+    [
+      "src/kernels/cuda/gdn_window.cu",
+      "03-prefill-cuda",
+      "manual reference"
+    ],
+    [
+      "src/kernels/cuda/gu2.cuh",
+      "02-expert-staging",
+      "textually reconciled"
+    ],
+    [
+      "src/kernels/cuda/iq_kernels.cu",
+      "02-expert-staging",
+      "textually reconciled"
+    ],
+    [
+      "src/kernels/cuda/iq_swapab_sm86.cuh",
+      "02-expert-staging",
+      "textually reconciled"
+    ],
+    [
+      "src/kernels/cuda/native_bf16.cu",
+      "10-shared-kernels",
+      "textually reconciled"
+    ],
+    [
+      "src/kernels/cuda/native_mmvq.cu",
+      "10-shared-kernels",
+      "textually reconciled"
+    ],
+    [
+      "src/kernels/cuda/window_gemm.cu",
+      "10-shared-kernels",
+      "textually reconciled"
+    ],
+    [
+      "src/kernels/cuda/window_gemm.cuh",
+      "10-shared-kernels",
+      "manual reference"
+    ],
+    [
+      "src/kernels/cuda/window_gemm_f8.cu",
+      "10-shared-kernels",
+      "textually reconciled"
+    ],
+    [
+      "src/kernels/cuda/window_gemm_kernels.hpp",
+      "10-shared-kernels",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/conversation/conversation_snapshot.cpp",
+      "07-memory-runtime",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/conversation/conversation_state.cpp",
+      "07-memory-runtime",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/decode/dflash2.cpp",
+      "05-speculation",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/decode/expert_dispatch.cpp",
+      "02-expert-staging",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/decode/kv_arena.cpp",
+      "04-attention-kv",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/decode/layer.cpp",
+      "10-shared-kernels",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/decode/mtp/common.hpp",
+      "05-speculation",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/decode/mtp/forward.cpp",
+      "05-speculation",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/decode/mtp/head.cpp",
+      "05-speculation",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/decode/mtp/load.cpp",
+      "05-speculation",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/decode/mtp/tensors.cpp",
+      "05-speculation",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/decode/native_head.cpp",
+      "10-shared-kernels",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/batch_sessions.cpp",
+      "10-shared-kernels",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/execution.cpp",
+      "10-shared-kernels",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/expert_execution.cpp",
+      "02-expert-staging",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/expert_plan.cpp",
+      "02-expert-staging",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/expert_plan.hpp",
+      "02-expert-staging",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/expert_resources.cpp",
+      "02-expert-staging",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/lifecycle.cpp",
+      "10-shared-kernels",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/projection.cpp",
+      "10-shared-kernels",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/record.hpp",
+      "10-shared-kernels",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/record_gdn.cpp",
+      "03-prefill-cuda",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/record_head.cpp",
+      "10-shared-kernels",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/record_inputs.cpp",
+      "10-shared-kernels",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/record_layer.cpp",
+      "10-shared-kernels",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/record_moe.cpp",
+      "10-shared-kernels",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/record_qsa.cpp",
+      "04-attention-kv",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/sm86_more.hpp",
+      "10-shared-kernels",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/sm86_ple_compact.hpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/kernels/attn_chain_kernel.cuh",
+      "10-shared-kernels",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/kernels/dec_moe.cuh",
+      "02-expert-staging",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/kernels/dec_moe_host.cuh",
+      "02-expert-staging",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/kernels/dec_moe_kernels.cuh",
+      "02-expert-staging",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/kernels/dec_moe_vram.cu",
+      "02-expert-staging",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/kernels/dense_tc.cu",
+      "10-shared-kernels",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/kernels/hc8_gr.cu",
+      "03-prefill-cuda",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/kernels/hc_fp8_mix.cu",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/kernels/hc_fused.cu",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/kernels/mid_chain.cu",
+      "10-shared-kernels",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/kernels/native_ple_postops.cu",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/kernels/native_ple_postops_body.inc",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/kernels/native_rope.cu",
+      "04-attention-kv",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/kernels/ngram.cpp",
+      "05-speculation",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/kernels/ple_dev.cu",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/kernels/q6k_head.cu",
+      "10-shared-kernels",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/kernels/qsa_decode_attn.cu",
+      "04-attention-kv",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/kernels/qsa_decode_attn_body.inc",
+      "04-attention-kv",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/kernels/qsa_k8v4_imma_sm86.inc",
+      "04-attention-kv",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/kernels/qsa_lsa_sm86.inc",
+      "04-attention-kv",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/kernels/qsa_prompt_attn_body.inc",
+      "04-attention-kv",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/kernels/qsa_select.cu",
+      "04-attention-kv",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/kernels/qsa_ward_sm86.inc",
+      "04-attention-kv",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/kernels/shared_expert.cu",
+      "02-expert-staging",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/kernels/verify_kernels.cu",
+      "10-shared-kernels",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/load/cache_size.cpp",
+      "07-memory-runtime",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/load/context.hpp",
+      "07-memory-runtime",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/load/engine_run.cpp",
+      "07-memory-runtime",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/load/resident_load.cpp",
+      "07-memory-runtime",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/load/resident_plan.cpp",
+      "07-memory-runtime",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/load/sessions.cpp",
+      "07-memory-runtime",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/load/sm86_auto_policy.hpp",
+      "07-memory-runtime",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/load/sm86_auto_runtime.hpp",
+      "07-memory-runtime",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/load/vision.cpp",
+      "07-memory-runtime",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/load/weights.cpp",
+      "07-memory-runtime",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/prefill/ahead.cpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/prefill/common.hpp",
+      "03-prefill-cuda",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/prefill/cpu_experts.cpp",
+      "03-prefill-cuda",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/prefill/expert_mmq.cpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/prefill/expert_stream.cpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/prefill/experts.cpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/prefill/experts.hpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/prefill/gdn.cpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/prefill/gemm.cu",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/prefill/inputs.cpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/prefill/kernels.cu",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/prefill/kernels_body.inc",
+      "03-prefill-cuda",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/prefill/layout.cpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/prefill/layout.hpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/prefill/lifecycle.cpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/prefill/ple.cpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/prefill/projection.cpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/prefill/qsa.cpp",
+      "04-attention-kv",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/prefill/run.cpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/prefill/run.hpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/prefill/sm86_ple_prefill.hpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/prefill/state.hpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/models/qwen4exp/serve/admission.hpp",
+      "10-shared-kernels",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/serve/batch.cpp",
+      "10-shared-kernels",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/serve/commands.cpp",
+      "10-shared-kernels",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/serve/engine.hpp",
+      "10-shared-kernels",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/serve/kv.cpp",
+      "10-shared-kernels",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/serve/prompt_read.cpp",
+      "10-shared-kernels",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/serve/prompt_read.hpp",
+      "10-shared-kernels",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/serve/serve.cpp",
+      "10-shared-kernels",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/serve/session.cpp",
+      "10-shared-kernels",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/serve/slots.cpp",
+      "10-shared-kernels",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/serve/solo.cpp",
+      "10-shared-kernels",
+      "manual reference"
+    ],
+    [
+      "src/models/qwen4exp/serve/tiers.cpp",
+      "10-shared-kernels",
+      "textually reconciled"
+    ],
+    [
+      "src/ngram/ple_reader.cpp",
+      "05-speculation",
+      "textually reconciled"
+    ],
+    [
+      "src/prefill/fp4_dense.cu",
+      "03-prefill-cuda",
+      "manual reference"
+    ],
+    [
+      "src/prefill/fp8_gemm.cu",
+      "03-prefill-cuda",
+      "manual reference"
+    ],
+    [
+      "src/prefill/i8_gemm.cu",
+      "03-prefill-cuda",
+      "manual reference"
+    ],
+    [
+      "src/prefill/mmq/mmq_common.cuh",
+      "03-prefill-cuda",
+      "manual reference"
+    ],
+    [
+      "src/prefill/moe_fp4.cu",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "src/prefill/moe_mxfp8.cu",
+      "03-prefill-cuda",
+      "manual reference"
+    ],
+    [
+      "src/prefill/q8_gemm.cu",
+      "03-prefill-cuda",
+      "manual reference"
+    ],
+    [
+      "src/program/cli/startup.cpp",
+      "08-integration",
+      "textually reconciled"
+    ],
+    [
+      "src/program/serve/request_prefill.cpp",
+      "08-integration",
+      "textually reconciled"
+    ],
+    [
+      "src/spec/draft_policy.cpp",
+      "05-speculation",
+      "textually reconciled"
+    ],
+    [
+      "tests/core/conversation_cache_test.cpp",
+      "07-memory-runtime",
+      "manual reference"
+    ],
+    [
+      "tests/core/kv_arena_test.cpp",
+      "04-attention-kv",
+      "textually reconciled"
+    ],
+    [
+      "tests/core/progress_wait_test.cpp",
+      "07-memory-runtime",
+      "textually reconciled"
+    ],
+    [
+      "tests/core/q4s_dense_source_test.cpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "tests/kernels/bf16_gemv_parity.cpp",
+      "09-test-source",
+      "textually reconciled"
+    ],
+    [
+      "tests/kernels/cpu/q4s_avx2_rows_test.cpp",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "tests/kernels/cpu/sm86_auto_policy_test.cpp",
+      "09-test-source",
+      "textually reconciled"
+    ],
+    [
+      "tests/kernels/dense_ops_parity.cpp",
+      "09-test-source",
+      "textually reconciled"
+    ],
+    [
+      "tests/kernels/exl3_gpu_parity.cpp",
+      "09-test-source",
+      "textually reconciled"
+    ],
+    [
+      "tests/kernels/gdn_seg_split_parity.cpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "tests/kernels/i8_gemm_epilogue_test.cpp",
+      "09-test-source",
+      "textually reconciled"
+    ],
+    [
+      "tests/kernels/sampler_parity.cpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "tests/kernels/window_gemm_parity.cpp",
+      "09-test-source",
+      "textually reconciled"
+    ],
+    [
+      "tests/models/qwen4exp/kernels/dec_gdn_parity.cpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "tests/models/qwen4exp/kernels/dec_moe_parity.cpp",
+      "02-expert-staging",
+      "manual reference"
+    ],
+    [
+      "tests/models/qwen4exp/kernels/dense_tc_parity.cpp",
+      "09-test-source",
+      "manual reference"
+    ],
+    [
+      "tests/models/qwen4exp/kernels/hc8_parity.cpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "tests/models/qwen4exp/kernels/kv_hybrid_parity.cpp",
+      "09-test-source",
+      "textually reconciled"
+    ],
+    [
+      "tests/models/qwen4exp/kernels/mid_chain_parity.cpp",
+      "09-test-source",
+      "textually reconciled"
+    ],
+    [
+      "tests/models/qwen4exp/kernels/native_grouped_parity.cpp",
+      "09-test-source",
+      "textually reconciled"
+    ],
+    [
+      "tests/models/qwen4exp/kernels/ple_dev_parity.cpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "tests/models/qwen4exp/kernels/ple_win_parity.cpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "tests/models/qwen4exp/kernels/q6k_head_parity.cpp",
+      "09-test-source",
+      "textually reconciled"
+    ],
+    [
+      "tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp",
+      "04-attention-kv",
+      "textually reconciled"
+    ],
+    [
+      "tests/models/qwen4exp/kernels/qsa_scores_parity.cpp",
+      "04-attention-kv",
+      "textually reconciled"
+    ],
+    [
+      "tests/models/qwen4exp/kernels/rope_parity.cpp",
+      "04-attention-kv",
+      "textually reconciled"
+    ],
+    [
+      "tests/models/qwen4exp/kernels/shared_expert_parity.cpp",
+      "02-expert-staging",
+      "textually reconciled"
+    ],
+    [
+      "tests/models/qwen4exp/mtp_plan_bytes_test.cpp",
+      "09-test-source",
+      "textually reconciled"
+    ],
+    [
+      "tests/models/qwen4exp/prefill/prefill_mmq_kq_test.cpp",
+      "03-prefill-cuda",
+      "textually reconciled"
+    ],
+    [
+      "tools/convert/native_mtp_metadata.py",
+      "08-integration",
+      "textually reconciled"
+    ],
+    [
+      "tools/convert/native_strata_metadata.py",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "tools/convert/native_strata_mtp.py",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "tools/convert/q4s_experts.py",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "tools/convert/q4s_import.py",
+      "06-format-compatibility",
+      "textually reconciled"
+    ],
+    [
+      "tools/convert/strata_drafter_sidecar.py",
+      "06-format-compatibility",
+      "textually reconciled"
+    ]
+  ],
+  "excluded": [
+    [
+      "cmake/check_kernel_stack.cmake",
+      "preserve upstream change"
+    ],
+    [
+      "cmake/platform.cmake",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/artifact/dequant.hpp",
+      "out of scope"
+    ],
+    [
+      "include/basalt/artifact/gguf_reader.hpp",
+      "out of scope"
+    ],
+    [
+      "include/basalt/core/conversation_cache.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/core/conversation_prefault.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/core/conversation_store.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/core/expert_map.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/core/expert_source.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/core/expert_tier.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/core/gpu_mem_info.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/core/loader.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/core/mapped_table.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/core/peer_experts.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/core/tier_policy.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/core/vmm.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/dense/model.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/kernels/exl3_kernels.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/kernels/fp8_tma/common.cuh",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/kernels/moe_ffn.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/model/adapter.hpp",
+      "out of scope"
+    ],
+    [
+      "include/basalt/model/batch_check.hpp",
+      "out of scope"
+    ],
+    [
+      "include/basalt/model/batch_driver.hpp",
+      "out of scope"
+    ],
+    [
+      "include/basalt/model/peer_hooks.hpp",
+      "out of scope"
+    ],
+    [
+      "include/basalt/models/hy4flash/kernels.hpp",
+      "out of scope"
+    ],
+    [
+      "include/basalt/models/qwen4exp/decode/dflash2_vocab.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/models/qwen4exp/decode/dflash2_vocab_map.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/models/qwen4exp/decode/dmtp.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/models/qwen4exp/decode/session.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/models/qwen4exp/kernels/kv_stream.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/models/qwen4exp/kernels/loop_adapter.hpp",
+      "preserve upstream file"
+    ],
+    [
+      "include/basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/models/qwen4exp/kernels/native_router.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/models/qwen4exp/kernels/verify_kernels.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/models/vram_reserve.hpp",
+      "out of scope"
+    ],
+    [
+      "include/basalt/platform/cpu.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/platform/memory.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/platform/vram_backing.hpp",
+      "preserve upstream file"
+    ],
+    [
+      "include/basalt/prefill/moe_fp4.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "include/basalt/program/gpu_select.hpp",
+      "out of scope"
+    ],
+    [
+      "include/basalt/program/options.hpp",
+      "out of scope"
+    ],
+    [
+      "include/basalt/protocol.hpp",
+      "out of scope"
+    ],
+    [
+      "serve/api/responses.py",
+      "out of scope"
+    ],
+    [
+      "serve/config.py",
+      "out of scope"
+    ],
+    [
+      "serve/docs_api.py",
+      "out of scope"
+    ],
+    [
+      "serve/engine/console.py",
+      "out of scope"
+    ],
+    [
+      "serve/engine/modelfile.py",
+      "out of scope"
+    ],
+    [
+      "serve/engine/vision.py",
+      "out of scope"
+    ],
+    [
+      "serve/frontend.py",
+      "out of scope"
+    ],
+    [
+      "serve/handler.py",
+      "out of scope"
+    ],
+    [
+      "serve/models/qwen.py",
+      "out of scope"
+    ],
+    [
+      "serve/prometheus.py",
+      "out of scope"
+    ],
+    [
+      "serve/router.py",
+      "out of scope"
+    ],
+    [
+      "serve/server.py",
+      "out of scope"
+    ],
+    [
+      "serve/service.py",
+      "out of scope"
+    ],
+    [
+      "serve/startup.py",
+      "out of scope"
+    ],
+    [
+      "serve/tests/test_config.py",
+      "preserve upstream change"
+    ],
+    [
+      "serve/tests/test_console_lines.py",
+      "out of scope"
+    ],
+    [
+      "serve/tests/test_console_page.py",
+      "out of scope"
+    ],
+    [
+      "serve/tests/test_engine_info.py",
+      "out of scope"
+    ],
+    [
+      "serve/tests/test_frontend_validation.py",
+      "out of scope"
+    ],
+    [
+      "serve/tests/test_loading.py",
+      "out of scope"
+    ],
+    [
+      "serve/tests/test_metrics.py",
+      "out of scope"
+    ],
+    [
+      "serve/tests/test_parallel.py",
+      "out of scope"
+    ],
+    [
+      "serve/tests/test_pcie_isolation.py",
+      "out of scope"
+    ],
+    [
+      "serve/tests/test_prometheus.py",
+      "out of scope"
+    ],
+    [
+      "serve/tests/test_reasoning_effort.py",
+      "out of scope"
+    ],
+    [
+      "serve/tests/test_responses.py",
+      "out of scope"
+    ],
+    [
+      "serve/tests/test_router.py",
+      "out of scope"
+    ],
+    [
+      "serve/tests/test_salty_api.py",
+      "out of scope"
+    ],
+    [
+      "serve/tests/test_server.py",
+      "out of scope"
+    ],
+    [
+      "serve/tests/test_startup.py",
+      "preserve upstream change"
+    ],
+    [
+      "serve/tests/test_trim.py",
+      "preserve upstream file"
+    ],
+    [
+      "serve/tests/test_untimed_reads.py",
+      "out of scope"
+    ],
+    [
+      "serve/tests/test_vision_cache.py",
+      "out of scope"
+    ],
+    [
+      "serve/util/config_json.py",
+      "out of scope"
+    ],
+    [
+      "serve/util/telemetry.py",
+      "out of scope"
+    ],
+    [
+      "serve/util/telemetry_worker.py",
+      "out of scope"
+    ],
+    [
+      "serve/web/app.css",
+      "out of scope"
+    ],
+    [
+      "serve/web/app.js",
+      "out of scope"
+    ],
+    [
+      "serve/web/bench.js",
+      "out of scope"
+    ],
+    [
+      "serve/web/chat.js",
+      "out of scope"
+    ],
+    [
+      "serve/web/i18n-en.js",
+      "out of scope"
+    ],
+    [
+      "serve/web/i18n-es.js",
+      "out of scope"
+    ],
+    [
+      "serve/web/i18n-ru.js",
+      "out of scope"
+    ],
+    [
+      "serve/web/i18n-zh.js",
+      "out of scope"
+    ],
+    [
+      "serve/web/i18n.js",
+      "out of scope"
+    ],
+    [
+      "serve/web/index.html",
+      "out of scope"
+    ],
+    [
+      "serve/web/lock.js",
+      "out of scope"
+    ],
+    [
+      "serve/web/marked.js",
+      "out of scope"
+    ],
+    [
+      "serve/web/monitor.html",
+      "out of scope"
+    ],
+    [
+      "serve/web/monitor.js",
+      "out of scope"
+    ],
+    [
+      "serve/web/share.js",
+      "out of scope"
+    ],
+    [
+      "serve/web/topbar.js",
+      "out of scope"
+    ],
+    [
+      "src/core/conversation_store.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/core/expert_tier.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/core/peer_experts.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/core/vmm.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/dense/forward.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/dense/session.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/kernels/cpu/nvfp4_avx2_rows.inc",
+      "preserve upstream change"
+    ],
+    [
+      "src/kernels/cuda/exl3_kernels.cu",
+      "preserve upstream change"
+    ],
+    [
+      "src/kernels/cuda/moe_tile.cu",
+      "preserve upstream change"
+    ],
+    [
+      "src/kernels/cuda/q6k_vhead.cu",
+      "preserve upstream change"
+    ],
+    [
+      "src/model/batch_check.cpp",
+      "out of scope"
+    ],
+    [
+      "src/models/deepseek41/dspark.cpp",
+      "out of scope"
+    ],
+    [
+      "src/models/deepseek41/kernels/attn_index.cu",
+      "out of scope"
+    ],
+    [
+      "src/models/deepseek41/model.cpp",
+      "out of scope"
+    ],
+    [
+      "src/models/deepseek41/model.hpp",
+      "out of scope"
+    ],
+    [
+      "src/models/deepseek41/ops_kernels.cpp",
+      "out of scope"
+    ],
+    [
+      "src/models/deepseek41/pack.cpp",
+      "out of scope"
+    ],
+    [
+      "src/models/deepseek41/pack_test.cpp",
+      "out of scope"
+    ],
+    [
+      "src/models/deepseek41/prefill_plan.hpp",
+      "out of scope"
+    ],
+    [
+      "src/models/deepseek41/prefill_plan_test.cpp",
+      "out of scope"
+    ],
+    [
+      "src/models/deepseek41/session.cpp",
+      "out of scope"
+    ],
+    [
+      "src/models/deepseek41/vision/reserve_test.cpp",
+      "out of scope"
+    ],
+    [
+      "src/models/ernie55/model.cpp",
+      "out of scope"
+    ],
+    [
+      "src/models/ernie55/session.cpp",
+      "out of scope"
+    ],
+    [
+      "src/models/gemma4/model.cpp",
+      "out of scope"
+    ],
+    [
+      "src/models/gemma4/model.hpp",
+      "out of scope"
+    ],
+    [
+      "src/models/gemma4/session.cpp",
+      "out of scope"
+    ],
+    [
+      "src/models/glm5next/model.cpp",
+      "out of scope"
+    ],
+    [
+      "src/models/hy4flash/context_policy.hpp",
+      "out of scope"
+    ],
+    [
+      "src/models/hy4flash/context_policy_test.cpp",
+      "out of scope"
+    ],
+    [
+      "src/models/hy4flash/kernels/kernels_parity.cpp",
+      "out of scope"
+    ],
+    [
+      "src/models/hy4flash/kernels/mla.cu",
+      "out of scope"
+    ],
+    [
+      "src/models/hy4flash/kernels/ops.cu",
+      "out of scope"
+    ],
+    [
+      "src/models/hy4flash/model.cpp",
+      "out of scope"
+    ],
+    [
+      "src/models/hy4flash/model.hpp",
+      "out of scope"
+    ],
+    [
+      "src/models/hy4flash/session.cpp",
+      "out of scope"
+    ],
+    [
+      "src/models/inkling2/dflash2.cpp",
+      "out of scope"
+    ],
+    [
+      "src/models/inkling2/expert_map.hpp",
+      "out of scope"
+    ],
+    [
+      "src/models/inkling2/expert_map_test.cpp",
+      "out of scope"
+    ],
+    [
+      "src/models/inkling2/kernels/attn.cu",
+      "out of scope"
+    ],
+    [
+      "src/models/inkling2/kernels/glue.cu",
+      "out of scope"
+    ],
+    [
+      "src/models/inkling2/kernels/ops.cu",
+      "out of scope"
+    ],
+    [
+      "src/models/inkling2/model.cpp",
+      "out of scope"
+    ],
+    [
+      "src/models/inkling2/model.hpp",
+      "out of scope"
+    ],
+    [
+      "src/models/inkling2/prompt.cpp",
+      "out of scope"
+    ],
+    [
+      "src/models/inkling2/session.cpp",
+      "out of scope"
+    ],
+    [
+      "src/models/qwen35/adapter.cpp",
+      "out of scope"
+    ],
+    [
+      "src/models/qwen4exp/adapter.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/cli/kv_batch.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/cli/loop_adapter.cpp",
+      "preserve upstream file"
+    ],
+    [
+      "src/models/qwen4exp/cli/loop_adapter.hpp",
+      "preserve upstream file"
+    ],
+    [
+      "src/models/qwen4exp/cli/options.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/decode/dmtp.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/decode/mtp/prefill.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/decode/session.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/batch_capture.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/batch_execution.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/commit.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/common.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/cpu_warm.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/cpu_warm.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/pipeline.cpp",
+      "preserve upstream file"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/profile.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/decode/verify/record.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/flags.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/kernels/dec_moe_peer.cuh",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/kernels/dec_moe_peer.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/kernels/dec_moe_peer_q0_m0.cu",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/kernels/dec_moe_peer_q1_m0.cu",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/kernels/dec_moe_peer_t_m0.cu",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/kernels/dec_moe_peer_t_m1.cu",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/kernels/dec_moe_tile.cuh",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/kernels/dense_sk_q8.cu",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/kernels/fwht256.cuh",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/kernels/kv_stream.cu",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/kernels/loop_ops.cu",
+      "preserve upstream file"
+    ],
+    [
+      "src/models/qwen4exp/kernels/native_router.cu",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/kernels/pk_moe.cu",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/kernels/q80_vhead.cu",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/kernels/qsa_dec_attn.cu",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/kernels/qsa_dec_attn_body.inc",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/kernels/qsa_dec_fused_body.inc",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/kernels/qsa_mid.cu",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/kernels/qsa_select_wide.cu",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/kernels/resident_plan.cuh",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/load/cache_fill.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/load/decode.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/load/dependencies.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/load/dispatch.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/load/helpers.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/load/layer_plan.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/load/peer_deal.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/load/peers.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/load/peers.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/load/pin_plan.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/load/prefill.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/load/prompt_split.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/load/qfn_run.cpp",
+      "preserve upstream file"
+    ],
+    [
+      "src/models/qwen4exp/load/window_rows.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/meta.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/prefill/expert_fp16.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/prefill/expert_fused.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/prefill/layer.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/prefill/peer.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/prefill/ple_warm.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/prefill/stream.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/prefill/tap.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/qwen4exp.cmake",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/serve/memory.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/serve/pipe_gate.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/serve/prompt.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/serve/prompt_split.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/serve/qfn_commands.cpp",
+      "preserve upstream file"
+    ],
+    [
+      "src/models/qwen4exp/serve/qfn_engine.hpp",
+      "preserve upstream file"
+    ],
+    [
+      "src/models/qwen4exp/serve/qfn_read.cpp",
+      "preserve upstream file"
+    ],
+    [
+      "src/models/qwen4exp/serve/qfn_read.hpp",
+      "preserve upstream file"
+    ],
+    [
+      "src/models/qwen4exp/serve/qfn_runtime.hpp",
+      "preserve upstream file"
+    ],
+    [
+      "src/models/qwen4exp/serve/qfn_serve.cpp",
+      "preserve upstream file"
+    ],
+    [
+      "src/models/qwen4exp/serve/qfn_session.cpp",
+      "preserve upstream file"
+    ],
+    [
+      "src/models/qwen4exp/serve/qfn_session.hpp",
+      "preserve upstream file"
+    ],
+    [
+      "src/models/qwen4exp/serve/qfn_slots.cpp",
+      "preserve upstream file"
+    ],
+    [
+      "src/models/qwen4exp/serve/qfn_solo.cpp",
+      "preserve upstream file"
+    ],
+    [
+      "src/models/qwen4exp/serve/qfn_vision.cpp",
+      "preserve upstream file"
+    ],
+    [
+      "src/models/qwen4exp/serve/reading_claims.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/serve/runtime_figures.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/serve/session.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/serve/slot_read.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/serve/tier_profile.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/serve/tier_rank.hpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/serve/verify.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/models/qwen4exp/serve/vision.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/platform/cpu.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/platform/memory.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "src/platform/vram_backing.cpp",
+      "preserve upstream file"
+    ],
+    [
+      "src/program/bench_main.cpp",
+      "out of scope"
+    ],
+    [
+      "src/program/cli/arguments.cpp",
+      "out of scope"
+    ],
+    [
+      "src/program/cli/gpu.cpp",
+      "out of scope"
+    ],
+    [
+      "src/program/cli/help.cpp",
+      "out of scope"
+    ],
+    [
+      "src/program/engine_session.cpp",
+      "out of scope"
+    ],
+    [
+      "src/program/generate/adapter.cpp",
+      "out of scope"
+    ],
+    [
+      "src/program/gpu_select.cpp",
+      "out of scope"
+    ],
+    [
+      "src/program/grammar/schema.cpp",
+      "out of scope"
+    ],
+    [
+      "src/program/grammar/schema_convert.cpp",
+      "out of scope"
+    ],
+    [
+      "src/program/grammar/schema_internal.hpp",
+      "out of scope"
+    ],
+    [
+      "src/program/serve/batch_plan.hpp",
+      "out of scope"
+    ],
+    [
+      "src/program/serve/batch_round.cpp",
+      "out of scope"
+    ],
+    [
+      "src/program/serve/commands.cpp",
+      "out of scope"
+    ],
+    [
+      "src/program/serve/console_stats.hpp",
+      "out of scope"
+    ],
+    [
+      "src/program/serve/prompt_parts.hpp",
+      "out of scope"
+    ],
+    [
+      "src/program/serve/protocol.cpp",
+      "out of scope"
+    ],
+    [
+      "src/program/serve/request.hpp",
+      "out of scope"
+    ],
+    [
+      "src/program/serve/request_parse.cpp",
+      "out of scope"
+    ],
+    [
+      "src/program/serve/request_restore.cpp",
+      "out of scope"
+    ],
+    [
+      "src/program/serve/runtime.cpp",
+      "out of scope"
+    ],
+    [
+      "src/program/serve/session_engine.cpp",
+      "out of scope"
+    ],
+    [
+      "src/program/serve/state.hpp",
+      "out of scope"
+    ],
+    [
+      "tests/core/conversation_store_test.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/core/conversation_validation_test.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/core/expert_dispatch_test.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/core/expert_layout_test.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/core/file_expert_source_test.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/core/host_registration_test.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/core/loader_test.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/core/model_file_test.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/core/tier_policy_test.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/kernels/cpu/nvfp4_cpu_rows_test.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/kernels/fp8_a8_gemm_test.cu",
+      "preserve upstream change"
+    ],
+    [
+      "tests/kernels/fp8_gemm_test.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/kernels/gqa_window_parity.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/kernels/moe_fp4_tma_test.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/kernels/moe_mxfp8_test.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/kernels/narrow_bf16_parity.cu",
+      "preserve upstream change"
+    ],
+    [
+      "tests/kernels/peer_tile_parity.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/kernels/ple_q4_parity.cpp",
+      "preserve upstream file"
+    ],
+    [
+      "tests/kernels/q6k_vhead_parity.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/kernels/q8_gemm_test.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/kernels/qwen4_mx8_prefill_parity.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/model/batch_check_test.cpp",
+      "out of scope"
+    ],
+    [
+      "tests/model/multi_gpu_test.cpp",
+      "out of scope"
+    ],
+    [
+      "tests/models/qwen4exp/cli/kv_batch_test.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/models/qwen4exp/dflash2_vocab_test.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/models/qwen4exp/dmtp_forward_test.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/models/qwen4exp/kernels/dec_moe_peer_tile_parity.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/models/qwen4exp/kernels/hc_fp8_mix_ref_parity.cu",
+      "preserve upstream change"
+    ],
+    [
+      "tests/models/qwen4exp/kernels/kv_stream_parity.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/models/qwen4exp/kernels/loop_ops_parity.cpp",
+      "preserve upstream file"
+    ],
+    [
+      "tests/models/qwen4exp/kernels/ple_dev_q4_parity.cpp",
+      "preserve upstream file"
+    ],
+    [
+      "tests/models/qwen4exp/kernels/q80_vhead_parity.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/models/qwen4exp/kernels/qsa_seg_parity.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/models/qwen4exp/kernels/qsa_verify_attn_parity.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/models/qwen4exp/load/peer_deal_test.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/models/qwen4exp/load/window_rows_test.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/models/qwen4exp/pin_plan_test.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/models/qwen4exp/prefill/prefill_fp4_test.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/models/qwen4exp/prefill/prefill_ple_warm_race_test.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/models/qwen4exp/prefill/prefill_ple_warm_test.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/models/qwen4exp/prefill/prefill_tap_slot_test.cpp",
+      "preserve upstream change"
+    ],
+    [
+      "tests/models/vram_reserve_test.cpp",
+      "out of scope"
+    ],
+    [
+      "tests/ngram/ple_reader_test.cpp",
+      "out of scope"
+    ],
+    [
+      "tests/platform/cpu_test.cpp",
+      "out of scope"
+    ],
+    [
+      "tests/program/admission_floor_test.cpp",
+      "out of scope"
+    ],
+    [
+      "tests/program/batch_plan_test.cpp",
+      "out of scope"
+    ],
+    [
+      "tests/program/console_stats_test.cpp",
+      "out of scope"
+    ],
+    [
+      "tests/program/conv_cache_test.cpp",
+      "out of scope"
+    ],
+    [
+      "tests/program/engine_session_test.cpp",
+      "out of scope"
+    ],
+    [
+      "tests/program/gpu_select_test.cpp",
+      "out of scope"
+    ],
+    [
+      "tests/program/grammar_schema_test.cpp",
+      "out of scope"
+    ],
+    [
+      "tests/program/pipe_gate_test.cpp",
+      "out of scope"
+    ],
+    [
+      "tests/program/prefill_plan_test.cpp",
+      "out of scope"
+    ],
+    [
+      "tests/program/prompt_parts_test.cpp",
+      "out of scope"
+    ],
+    [
+      "tests/program/protocol_lines_test.cpp",
+      "out of scope"
+    ],
+    [
+      "tests/program/tokenizer_bench.cpp",
+      "out of scope"
+    ],
+    [
+      "tests/spec/draft_policy_test.cpp",
+      "out of scope"
+    ],
+    [
+      "tools/community_sync.py",
+      "out of scope"
+    ],
+    [
+      "tools/convert/arch/__init__.py",
+      "out of scope"
+    ],
+    [
+      "tools/convert/arch/deepseek41.py",
+      "out of scope"
+    ],
+    [
+      "tools/convert/arch/glm5next.py",
+      "out of scope"
+    ],
+    [
+      "tools/convert/arch/hy4flash.py",
+      "out of scope"
+    ],
+    [
+      "tools/convert/arch/qwen4exp.py",
+      "out of scope"
+    ],
+    [
+      "tools/convert/convert.py",
+      "out of scope"
+    ],
+    [
+      "tools/convert/legacy_pack.py",
+      "preserve upstream file"
+    ],
+    [
+      "tools/convert/model_sections.py",
+      "out of scope"
+    ],
+    [
+      "tools/convert/test_checkpoint_qwen4moe.py",
+      "out of scope"
+    ],
+    [
+      "tools/convert/test_convert_deepseek41.py",
+      "out of scope"
+    ],
+    [
+      "tools/convert/test_convert_qwen4exp_gguf.py",
+      "out of scope"
+    ],
+    [
+      "tools/convert/test_legacy_pack.py",
+      "preserve upstream file"
+    ],
+    [
+      "tools/convert/verify_pack.py",
+      "out of scope"
+    ],
+    [
+      "tools/migrations/config_v1_to_v2.py",
+      "out of scope"
+    ],
+    [
+      "tools/migrations/test_config_v1_to_v2.py",
+      "out of scope"
+    ],
+    [
+      "tools/strata_updates/review.py",
+      "out of scope"
+    ],
+    [
+      "tools/test_community_sync.py",
+      "out of scope"
+    ]
+  ],
+  "omitted_historical": [
+    "patches/archived/architecture/P5-Decode/Combined-QSA-PCIE-IQ/PCIE-TEST-CORRECTION.patch",
+    "patches/archived/architecture/P5-Decode/Stage-Diagnostic/stage-diagnostic.patch",
+    "patches/archived/architecture/sm86-baseline.patch",
+    "patches/archived/earlier-development/Device-Staging-Prefill-2026-12-12/combined-candidate-2026-12-14/git-diff-HEAD.patch",
+    "patches/archived/earlier-development/Package1-CUDA-2026-12-11/before-package1.patch",
+    "patches/archived/earlier-development/Package1-CUDA-2026-12-11/package1-candidate/source.patch",
+    "patches/archived/earlier-development/Package1-CUDA-2026-12-11/package1-validated/source.patch",
+    "patches/archived/earlier-development/Package3-Memory-2026-12-11/package3-candidate/source.patch",
+    "patches/archived/earlier-development/Package4-Integration-2026-12-11/package4-validated-text/source.patch",
+    "patches/archived/earlier-development/Package4-Reaudit-2026-12-12/phase5-runtime-candidate/source.patch",
+    "patches/archived/earlier-development/baseline-sm86-20261211/source.patch",
+    "patches/archived/earlier-development/gdn-sm86/source-gdnf1.patch"
+  ],
+  "combined_textual_check": "passed",
+  "validation": "Ampere textual checks passed; manual references check against original baseline. No build or runtime acceptance.",
+  "privacy_review": {
+    "scope": "all proposed repository files; independent checks of exported history follow before publication",
+    "patterns": "personal paths/names, private hosts, emails, internal IPv4, credential formats and secret assignments",
+    "matches": 0,
+    "limitations": "pattern scanning cannot establish absence of every possible secret"
+  }
+}

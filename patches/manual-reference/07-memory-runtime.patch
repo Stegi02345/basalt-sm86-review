@@ -1,0 +1,419 @@
+diff --git a/src/core/host_range_lock.cpp b/src/core/host_range_lock.cpp
+--- a/src/core/host_range_lock.cpp
++++ b/src/core/host_range_lock.cpp
+@@ -24,6 +24,11 @@
+ 
+ size_t lock_range(const void* p, size_t bytes) {
+     if (p == nullptr || bytes == 0) return 0;
++    const size_t page = (size_t)basalt::platform::system_page_size();
++    if (!page || reinterpret_cast<uintptr_t>(p) % page) return 0;
++    // Never let OS page rounding take more bytes than the cache's remaining cap.
++    bytes -= bytes % page;
++    if (!bytes) return 0;
+     const basalt::platform::LockResult r = basalt::platform::lock_resident(const_cast<void*>(p), bytes);
+     if (r.locked_bytes < bytes) note_short_lock(bytes, r.locked_bytes, r.note);
+     return r.locked_bytes;   // a refused range locks nothing and is ordinary memory; a partial one locks its prefix
+@@ -42,12 +47,11 @@
+     if (!enabled()) return;   // no tier, nothing to hold
+     // Read what the machine will spare for every park rather than once here. A cache built while the box is at its
+     // most crowded - an engine starting beside the one it replaces - would otherwise keep the tier pageable for the
+-    // rest of the run, which is the exact failure this lock exists to stop. An unknown reading asks for the tier in
+-    // full and lets the OS refuse what it cannot give.
++    // rest of the run. Unknown telemetry fails closed; the conversation remains pageable.
+     set_lock(&kMlockRange, [this] {
+         bool known = false;
+         const uint64_t spare = basalt::platform::ram_budget(&known);
+-        return known && spare < budget_ ? static_cast<size_t>(spare) : static_cast<size_t>(budget_);
++        return known ? static_cast<size_t>(std::min<uint64_t>(spare, budget_)) : size_t(0);
+     });
+ }
+ 
+diff --git a/src/models/qwen4exp/load/engine_run.cpp b/src/models/qwen4exp/load/engine_run.cpp
+--- a/src/models/qwen4exp/load/engine_run.cpp
++++ b/src/models/qwen4exp/load/engine_run.cpp
+@@ -1,5 +1,11 @@
++#if BASALT_CUDA_CC == 86
++#include "../../../../compat/q4s/engine/include/strata/kernels/q4s_expert.hpp"
++#include "../../../../compat/q4s/q4s_dense_source.hpp"
++#endif
+ // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
+ #include <cuda_runtime.h>
++#include <cstdlib>
++#include <cstring>
+ 
+ #include "basalt/models/vram_reserve.hpp"
+ #include "basalt/program/flag_rules.hpp"
+@@ -9,11 +15,13 @@
+ #include "basalt/core/prompt_stage.hpp"
+ #include "basalt/core/shipped_profiles.hpp"
+ #include "basalt/kernels/cpu/exl3_cpu.hpp"
++#include "basalt/models/qwen4exp/decode/sm86_iq_stage.hpp"
+ #include "basalt/kernels/exl3_kernels.hpp"
+ #include "basalt/models/qwen4exp/shared_names.hpp"
+ #include "basalt/platform/compiler.hpp"
+ #include "basalt/platform/file.hpp"
+ #include "context.hpp"
++#include "sm86_auto_runtime.hpp"
+ #include "basalt/models/qwen4exp/decode/native_dense.hpp"
+ #include "dense_i8.hpp"
+ #include "../../../program/generate/run.hpp"
+@@ -29,7 +37,9 @@
+     std::string& ppl_base = o.ppl_base;
+     std::string& ppl_out = o.ppl_out;
+     basalt::core::ModelSources srcs;
+-    basalt::core::ModelFile model_file;
++    basalt::core::ModelFile model_file, df_sidecar, mtp_sidecar;
++    bool native_strata_trunk = false;
++    std::string native_ple_path;
+     bool dense_pack = false;   // no routed experts: none of the expert tiers, cache, pool or peers exist
+     {
+         std::string merr;
+@@ -37,6 +47,108 @@
+             return fatal_start_error("--model: " + merr);
+         }
+         basalt::core::model_sources(model_file, srcs);
++        // A thin dense companion binds the original Strata file; the routed
++        // experts are never materialized in a second model file.
++        auto external_strata = [&](const basalt::core::ModelFile& pack, const char* key,
++                                   basalt::core::FileRange& dest) -> bool {
++            const auto* record = pack.meta().get(key);
++            if (!record) return true;
++#if BASALT_CUDA_CC == 86
++            const auto* p = record->get("path");
++            const auto* n = record->get("bytes");
++            const auto* h = record->get("sha256");
++            if (!dest.empty() || !p || !p->is_string() || !n ||
++                n->type != basalt::core::Json::Type::Int || n->neg || !h ||
++                !h->is_string() || h->s.size() != 64 || p->s.size() < 7 ||
++                p->s.compare(p->s.size()-7,7,".strata") != 0) {
++                merr = "native Strata: invalid external source record"; return false;
++            }
++            basalt::core::FileRange source(p->s);
++            if (!source.exists() || source.size() != n->u64()) {
++                merr = "native Strata: source size or path differs from companion"; return false;
++            }
++            uint8_t magic[8]{};
++            if (!basalt::core::read_range_at(source,0,magic,8,merr) ||
++                std::memcmp(magic,"STRATA\0\1",8)!=0) {
++                merr = "native Strata: invalid source magic"; return false;
++            }
++            dest = std::move(source); return true;
++#else
++            merr = "native Strata requires SM86"; return false;
++#endif
++        };
++        native_strata_trunk = model_file.meta().get("native_strata_trunk") != nullptr;
++        if (!external_strata(model_file,"native_strata_trunk",srcs.experts))
++            return fatal_start_error(merr);
++        if (native_strata_trunk) {
++#if BASALT_CUDA_CC == 86
++            if(model_file.meta().get("native_dense_map")) {
++                if(!basalt::compat::register_q4s_dense_source(model_file,srcs.experts,merr))
++                    return fatal_start_error(merr);
++                basalt::log::info("basalt generate","native Strata: direct dense decoder registered");
++            }
++#endif
++            const auto* pr=model_file.meta().get("native_strata_ple");
++            const auto* pp=pr?pr->get("path"):nullptr;
++            const auto* pn=pr?pr->get("bytes"):nullptr;
++            const auto* ph=pr?pr->get("sha256"):nullptr;
++            if(!pp||!pp->is_string()||!pn||pn->type!=basalt::core::Json::Type::Int||pn->neg||
++               !ph||!ph->is_string()||ph->s.size()!=64)
++                return fatal_start_error("native Strata: missing PLE binding");
++            native_ple_path=pp->s;
++            uint64_t ple_size=0;
++            if(!basalt::platform::file_size(native_ple_path,ple_size)||ple_size!=pn->u64())
++                return fatal_start_error("native Strata: PLE file size mismatch");
++            try {
++                basalt::GgufFile ple(native_ple_path);
++                const auto* pt=ple.find("per_layer_token_embd.weight");
++                if(!pt||pt->shape.size()!=2||pt->shape[0]!=128||pt->shape[1]!=160003086||
++                   pt->type!=20||pt->offset>ple_size-ple.data_start()||
++                   11520222192ull>ple_size-ple.data_start()-pt->offset)
++                    return fatal_start_error("native Strata: PLE tensor invalid");
++            } catch(const std::exception& e){return fatal_start_error(e.what());}
++            // First supported runtime uses a compact resident arena, not fixed
++            // device slots, mmap, or the resident complement's file-extent path.
++            if (o.mmap_experts || o.resident_cpu_experts || !o.shared_expert_arena.empty() ||
++                o.gpus.mode != basalt::program::GpuMode::One ||
++                basalt::core::exp_flag("sm86_gpu_experts",0)!=0 ||
++                basalt::core::exp_flag("sm86_device_stage",0)!=0 ||
++                basalt::core::exp_flag("sm86_dm_tail",0)!=0)
++                return fatal_start_error("native Strata: single GPU compact arena; omit mmap/resident-experts and fixed-slot staging flags");
++            o.adapt_every=0;
++            o.pcie_frac=0.0;
++        }
++        context.dflash2_meta = &model_file.meta();
++        if (const char* path = std::getenv("BASALT_DFLASH2_PACK"); path && *path) {
++            if (!df_sidecar.open(path, merr) || !df_sidecar.load_meta(merr))
++                return fatal_start_error("external DFlash2: " + merr);
++            srcs.dflash2 = df_sidecar.range("dflash2");
++            if (srcs.dflash2.empty()) return fatal_start_error("external DFlash2: missing dflash2 section");
++            context.dflash2_meta = &df_sidecar.meta();
++            basalt::log::info("basalt dflash2", "external drafter: %s", path);
++        }
++        if (const char* path = std::getenv("BASALT_MTP_PACK"); path && *path) {
++            if (!mtp_sidecar.open(path, merr) || !mtp_sidecar.load_meta(merr))
++                return fatal_start_error("external MTP: " + merr);
++            basalt::core::ModelSources ms;
++            basalt::core::model_sources(mtp_sidecar, ms);
++            if (!external_strata(mtp_sidecar,"native_strata_mtp",ms.mtp_experts))
++                return fatal_start_error(merr);
++#if BASALT_CUDA_CC == 86
++            if(mtp_sidecar.meta().get("native_mtp_dense")){
++                if(!basalt::compat::register_q4s_dense_source(mtp_sidecar,ms.mtp_experts,merr))
++                    return fatal_start_error(merr);
++                basalt::log::info("basalt mtp","native Strata: direct dense decoder registered");
++            }
++#endif
++            if (ms.mtp_dense.empty() || ms.mtp_dense_index.empty() || ms.mtp_experts.empty() || ms.mtp_experts_layout.empty())
++                return fatal_start_error("external MTP: missing dense, index, expert or layout section");
++            srcs.mtp_dense = ms.mtp_dense;
++            srcs.mtp_dense_index = ms.mtp_dense_index;
++            srcs.mtp_experts = ms.mtp_experts;
++            srcs.mtp_experts_layout = ms.mtp_experts_layout;
++            basalt::log::info("basalt mtp", "external drafter: %s", path);
++        }
+         // the source tensors (embedding, PLE table, native projections, head) are served through the GGUF view of the file
+         o.native_shards = {o.model};
+         // a dense model (no qwen4exp.expert_count) has no experts section; the pack's metadata says which it is
+@@ -63,6 +175,8 @@
+         // 8-bit copies (hc8)
+         if (!basalt::core::hc_fp8_read(model_file, merr)) return fatal_start_error(o.model + ": " + merr);
+         const bool hc_fp8 = basalt::core::hc_fp8_loaded();
++        if (hc_fp8 && !mtp_sidecar.path().empty())
++            return fatal_start_error("external MTP: FP8 HC target not supported by this sidecar loader");
+         if (srcs.dense.empty() || srcs.dense_index.empty() || (!hc_fp8 && srcs.hc8.empty()) ||
+             (!dense_pack && (srcs.experts.empty() || srcs.experts_layout.empty()))) {
+             return fatal_start_error(o.model + (dense_pack ? " lacks the dense, dense.index or hc8 section"
+@@ -127,8 +241,28 @@
+         }
+         if (!hc_fp8) {   // the 8-bit hyper-connection copies
+             std::map<std::string, basalt::core::Hc8Copy> table;
+-            if (!basalt::core::hc8_read(srcs.hc8, table, merr)) {
+-                return fatal_start_error(o.model + ": " + merr);
++            bool hc_ok=false;
++#if BASALT_CUDA_CC == 86
++            if(native_strata_trunk && model_file.meta().get("native_dense_sections"))
++                hc_ok=basalt::compat::build_q4s_hc8(model_file,table,merr);
++            else
++#endif
++                hc_ok=basalt::core::hc8_read(srcs.hc8,table,merr);
++            if(!hc_ok)return fatal_start_error(o.model+": "+merr);
++            if (!mtp_sidecar.path().empty()) {
++                std::map<std::string, basalt::core::Hc8Copy> mt;
++                bool mt_ok=false;
++#if BASALT_CUDA_CC == 86
++                if(mtp_sidecar.meta().get("native_mtp_dense"))
++                    mt_ok=basalt::compat::build_q4s_hc8(mtp_sidecar,mt,merr);
++                else
++#endif
++                    mt_ok=basalt::core::hc8_read(mtp_sidecar.range("hc8"), mt, merr);
++                if(!mt_ok)return fatal_start_error("external MTP hc8: "+merr);
++                for (auto& [name, copy] : mt) {
++                    if (name.rfind("mtp.", 0) != 0) return fatal_start_error("external MTP: invalid HC8 name " + name);
++                    table.insert_or_assign(name, std::move(copy));
++                }
+             }
+             basalt::core::hc8_set_table(std::move(table));
+         }
+@@ -242,6 +376,33 @@
+         o.vram_reserve_mib = reserve.mib;
+     }
+     if (const auto code = cli::resolve_model_options(o, multi_gpu)) return *code;
++    if (native_strata_trunk) {
++        // The generic profile-based defaults just selected mmap/resident
++        // complement. A native variable-size source instead owns its arena.
++        o.mmap_experts=false;
++        o.resident_cpu_experts=false;
++        o.resident_soft=false;
++        o.adapt_every=0;
++        // The compact arena is already pinned before the prefill host plan.
++        // Do not impose the generic auto-prefill 8192-row minimum on this
++        // experimental source. A bounded fixed chunk keeps host reservations
++        // small; explicit numeric prefill settings are still respected.
++        if (o.prefill_auto) {
++            o.prefill_auto=false;
++            o.prefill_auto_fit=false;
++            o.prefill_chunk=std::min<int64_t>(512,o.max_context);
++            if(hw_auto::eligible(o)) {
++                const auto* rec=model_file.meta().get("native_strata_trunk");
++                const auto* bytes=rec?rec->get("expert_bytes"):nullptr;
++                if(bytes && bytes->type==basalt::core::Json::Type::Int && !bytes->neg)
++                    o.prefill_chunk=hw_auto::compact_chunk(hw_auto::memory(),bytes->u64(),
++                        basalt::platform::ram_reserve(),o.max_context,o.prefill_auto_max);
++            }
++            basalt::log::info("basalt generate","native Strata: conservative prefill chunk %lld (auto disabled)",
++                             (long long)o.prefill_chunk);
++        }
++        basalt::log::info("basalt generate","native Strata: compact RAM arena selected");
++    }
+     // chain B for batch windows (batch > 1 takes no pair): on by rule, no flag. The first-card reserve is added here
+     // and taken back by chain_b_off when the experts would not fit beside it.
+     bool pipe_batch_want = multi_gpu && o.gpus.cards.size() == 2 && !o.mtp.empty() && o.serve && o.batch > 1 &&
+@@ -257,6 +418,19 @@
+         // A stage's prompt path borrows from that stage's own expert cache: the loan is the tail of the stage's own
+         // cache (see `PfPart` in the serve block), and outside the prompt that tail is expert cache, so a large chunk
+         // costs a stage nothing permanent.
++    }
++    if(hw_auto::eligible(o)) {
++        // Explicit --kv and --exp values win. No speculative arithmetic or
++        // new GPU kernels are selected solely by card name.
++        if(o.kv.empty())o.kv="k8v4";
++        if(native_strata_trunk) {
++            hw_auto::default_exp("sm86_q4s",1);
++            hw_auto::default_exp("q4s_avx2",1);
++        }
++        const auto m=hw_auto::memory();
++        basalt::log::info("basalt generate","SM86 auto: RAM free %.2f GiB, commit free %s%.2f GiB, KV %s; existing expert/worker planners retained",
++            double(m.ram_available)/hw_auto::GiB,m.commit_known?"":"unknown / ",
++            double(m.commit_free)/hw_auto::GiB,o.kv.c_str());
+     }
+     if (const auto code = cli::prepare_input_options(o)) return *code;
+     basalt::core::qsa_set_kv_int8(o.kv == "int8");
+@@ -272,7 +446,7 @@
+         // the source tensors hold the PLE table (a pack without per-layer embeddings has neither it nor the layer's weights)
+         try {
+             const basalt::GgufModel model(o.native_shards);
+-            if (model.find("per_layer_token_embd.weight") == nullptr && model.find("blk.1.ple_key.weight") != nullptr) {
++            if (native_ple_path.empty() && model.find("per_layer_token_embd.weight") == nullptr && model.find("blk.1.ple_key.weight") != nullptr) {
+                 basalt::log::error("basalt generate", "%s has no per_layer_token_embd.weight", o.model.c_str());
+                 return 2;
+             }
+@@ -326,6 +500,79 @@
+         // anything is allocated: an unsupported type would otherwise fail from inside the first verify window or leave
+         // the prompt path's fp16 buffer unwritten.
+         const auto& lay = basalt::kernels::cpu::expert_layout();
++        const bool q4s=std::any_of(lay.fmt.begin(),lay.fmt.end(),[](const auto& f){return f.gu_type==150;});
++        if(q4s) {
++#if BASALT_CUDA_CC == 86
++            if(basalt::core::exp_flag("sm86_q4s",0)!=1 ||
++               o.gpus.mode!=basalt::program::GpuMode::One || o.peer_device>=1 || split_mode ||
++               g0.n_embd!=2048 || g0.n_ff!=512 || g0.n_expert!=256 ||
++               g0.n_expert_used!=8 || g0.n_layers!=40 ||
++               basalt::core::exp_flag("sm86_monomoe_shared",0)!=0)
++                return fatal_start_error("Q4S: explicit sm86_q4s=1, single GPU A3B and independent shared expert required");
++            for(int64_t l=0;l<g0.n_layers;++l)
++                if(native_strata_trunk ? (!lay.has_per_expert(l) ||
++                      lay.fmt[(size_t)l].gu_type!=150 || lay.fmt[(size_t)l].up_type!=150 ||
++                      lay.fmt[(size_t)l].d_type!=150) : !basalt::kernels::cpu::q4s_layer(lay,l))
++                    return fatal_start_error("Q4S: mixed trunk formats not supported");
++            if(!strata::kernels::q4s_init(-1))return fatal_start_error("Q4S: device tables initialization failed");
++#else
++            return fatal_start_error("Q4S: SM86 build required");
++#endif
++        }
++        // A previously validated strict staging family is eligible only
++        // when every existing admission condition holds. Partial manual flag
++        // sets are not completed automatically: explicit controls stay intact.
++        if(hw_auto::eligible(o) && !q4s && o.serve && o.reproducible &&
++           o.resident_cpu_experts && o.resident_pin && !o.diag_fixed_experts &&
++           lay.native && g0.n_embd==2048 && g0.n_ff==512 && g0.n_expert_used==8 &&
++           o.spec<=8 && o.batch<=1 && o.peer_device<1 && !split_mode) {
++            auto& ex=basalt::core::diagnostics().exp;
++            bool automatic=true;
++            for(const char* k:{"sm86_gpu_experts","sm86_device_stage","sm86_iq_stage","sm86_dm_tail"})
++                if(ex.count(k))automatic=false;
++            bool all=automatic;
++            for(int64_t l=0;all && l<g0.n_layers;++l)
++                all=basalt::kernels::sm86_iq_stage_layer(lay,l);
++            if(all) {
++                for(const char* k:{"sm86_gpu_experts","sm86_device_stage","sm86_iq_stage","sm86_dm_tail"})
++                    hw_auto::default_exp(k,1);
++                basalt::log::info("basalt generate","SM86 auto: eligible strict IQ device staging");
++            }
++        }
++        // A3B on Ampere: a single arithmetic backend, regardless of the cache's contents.
++        // Opt in, and refuse layouts for which the bounded host planner cannot guarantee it.
++        const double stable_gpu = basalt::core::exp_flag("sm86_gpu_experts", 0);
++        const double device_stage = basalt::core::exp_flag("sm86_device_stage", 0);
++        const double iq_stage = basalt::core::exp_flag("sm86_iq_stage", 0);
++        if (iq_stage != 0 && (iq_stage != 1 || device_stage != 1 || stable_gpu != 1))
++            return fatal_start_error("sm86_iq_stage: needs strict device staging mode 1");
++        if (device_stage != 0 && (device_stage != 1 || stable_gpu != 1 ||
++            basalt::core::exp_flag("sm86_dm_tail", 0) != 1))
++            return fatal_start_error("sm86_device_stage: needs strict GPU experts and device tail mode 1");
++        if (stable_gpu != 0) {
++#if BASALT_CUDA_CC == 86
++            if (stable_gpu != 1 || !o.serve || o.gpus.mode != basalt::program::GpuMode::One ||
++                o.batch > 1 || !o.reproducible || !o.resident_cpu_experts || !o.resident_pin ||
++                o.diag_fixed_experts || !lay.native || g0.n_embd != 2048 ||
++                g0.n_ff != 512 || g0.n_expert_used != 8 || o.spec > 8 ||
++                basalt::core::exp_flag("sm86_dm_tail", 0) != (device_stage == 1 ? 1 : 0))
++                return fatal_start_error("sm86_gpu_experts: needs reproducible single-slot A3B SM86, pinned resident experts, spec <= 8 and compatible expert planner");
++            for (int64_t l = 0; l < g0.n_layers; ++l) {
++                const auto& f = lay.fmt[(size_t) l];
++                const bool legacy = !lay.has_per_expert(l) && f.up_type == f.gu_type &&
++                    (f.gu_type == 23 || f.gu_type == 12) && f.d_type == 12 && lay.blob_bytes(l) % 16 == 0;
++                const bool iq_grouped = iq_stage == 1 && basalt::kernels::sm86_iq_stage_layer(lay, l);
++                if (!legacy && !iq_grouped) {
++                    char msg[256];
++                    std::snprintf(msg, sizeof msg, "sm86_gpu_experts: unsupported expert format or layout at layer %lld (gate/up/down %d/%d/%d)",
++                                  (long long)l, f.gu_type, f.up_type, f.d_type);
++                    return fatal_start_error(msg);
++                }
++            }
++#else
++            return fatal_start_error("sm86_gpu_experts: SM86 build required");
++#endif
++        }
+         auto is_exl3_fam = [](int t) {
+             return basalt::kernels::cpu::exl3_supported(t) || basalt::kernels::cpu::stq_pair_supported(t);
+         };
+@@ -362,7 +609,8 @@
+                             return fatal_start_error(msg);
+                         }
+                     } else if (gt != f.gu_type || dt != f.d_type || ut != f.up_type ||
+-                               lay.blob_size(l, e) != lay.blob_bytes(l)) {
++                               (lay.blob_size(l, e) != lay.blob_bytes(l) &&
++                                !(native_strata_trunk && f.gu_type==150))) {
+                         char msg[224];
+                         std::snprintf(msg, sizeof msg,
+                                       "layer %lld expert %lld: non-STQ v8 per-expert types or blob sizes must match the layer line",
+@@ -418,7 +666,7 @@
+                          basalt::ggml_type_name((uint32_t) f.d_type), (long long) l, (long long) e,
+                          mx8 ? (tail ? "device-planned tail + tensor-core tiles" : "tensor-core tiles")
+                              : tail ? "device-planned tail + grouped kernels" : "grouped kernels",
+-                         mx8 ? "MXFP8 tensor cores"
++                         f.gu_type==150 ? "Q4S grouped" : mx8 ? "MXFP8 tensor cores"
+                              : basalt::prefill::mmq::fits(f.gu_type, 2 * f.n_ff) && basalt::prefill::mmq::fits(f.up_type, 2 * f.n_ff) &&
+                                        basalt::prefill::mmq::fits(f.d_type, f.n_embd)
+                                    ? "MMQ" : "dequant GEMM");
+@@ -429,10 +677,11 @@
+     // slower link it must shrink or the window waits for it.  The real H2D bandwidth is probed once; at x16 rates
+     // the default stays.
+     double main_link_gbps = 0;   // the probed host->device bandwidth
+-    if (o.diag_fixed_experts) {   // a prompt's missed experts over PCIe on the GPU, no CPU rows (the windows: serve/verify)
++    if (o.diag_fixed_experts || basalt::core::exp_flag("sm86_gpu_experts", 0) != 0) {   // GPU arithmetic for pinned misses, retain the real cache in the new mode
+         o.pcie_frac = 1.0;
+         o.prefill_cpu_share = 0.0;
+     }
++    if (basalt::core::exp_flag("sm86_gpu_experts", 0) != 0) basalt::log::info("basalt generate", "SM86 stable GPU experts: resident hits plus PCIe misses, no mixed verifier arithmetic");
+     if (dense_pack) o.pcie_frac = 0.0;   // no experts to share over the link
+     if (o.pcie_frac < 0.0) {
+         const double base = 0.55;
+diff --git a/tests/core/conversation_cache_test.cpp b/tests/core/conversation_cache_test.cpp
+--- a/tests/core/conversation_cache_test.cpp
++++ b/tests/core/conversation_cache_test.cpp
+@@ -1223,6 +1223,21 @@
+         std::vector<int32_t> dense{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 99};
+         check(cache.best(dense, {}, true).tokens == 16, "slot value: the dense old slot survived");
+     }
++    {   // Segments own page-aligned allocations, including the final partial segment.
++        ConversationBuffer b;
++        const size_t page = (size_t)basalt::platform::system_page_size();
++        b.resize(ConversationBuffer::segment_bytes + 123, 7);
++        size_t segments = 0;
++        bool aligned = b.visit(0, b.size(), [&](const uint8_t* p, size_t, size_t) {
++            ++segments;
++            return page && reinterpret_cast<uintptr_t>(p) % page == 0;
++        });
++        check(aligned && segments == 2, "conversation segments own separate page-aligned memory");
++        ConversationBuffer c = b;
++        check(c == b && c.visit(0, c.size(), [&](const uint8_t* p, size_t, size_t) {
++            return page && reinterpret_cast<uintptr_t>(p) % page == 0;
++        }), "copied conversation segments stay aligned");
++    }
+     {   // a parked image's K/V is held against the OS paging it out, to the cap the serving layer set
+         g_locked = g_unlocked = 0;
+         const size_t kv = 64 << 10, both = 2 * kv;   // the image's two K/V buffers

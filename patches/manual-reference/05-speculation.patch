@@ -1,0 +1,186 @@
+diff --git a/src/models/qwen4exp/decode/dflash2.cpp b/src/models/qwen4exp/decode/dflash2.cpp
+--- a/src/models/qwen4exp/decode/dflash2.cpp
++++ b/src/models/qwen4exp/decode/dflash2.cpp
+@@ -206,7 +206,7 @@
+ 
+ bool Dflash2Drafter::shortlist_selector(const uint16_t* pred, const uint16_t* succ, const std::vector<int32_t>& listed,
+                                         std::string& err) {
+-    const size_t rank = (size_t) c_.rank, n = listed.size();
++    const size_t rank = selector_q4_ ? (size_t)c_.rank / 32 * 9 : (size_t)c_.rank, n = listed.size();
+     // the listed tokens' rows on the device, and each token's row there (-1: not listed)
+     std::vector<int32_t> col((size_t) sel_rows_, -1);
+     std::vector<uint16_t> rows(n * rank);
+@@ -246,7 +246,9 @@
+         const Json* t = tens->get(name);
+         const Json* ty = t ? t->get("type") : nullptr;
+         type = ty != nullptr && ty->is_string() ? ty->s : "BF16";
+-        const uint64_t want = type == "BF16"           ? (uint64_t) elems * 2
++        const uint64_t want = type == "F32" ? (uint64_t) elems * 4
++                              : type == "BF16"           ? (uint64_t) elems * 2
++                              : type == "Q4_0"         ? (uint64_t) elems / 32 * 18
+                               : type == "Q8_0"         ? (uint64_t) elems / 32 * 34
+                               : type == "NVFP4_PLANES" ? (uint64_t) elems / 64 * 36
+                                                        : 0;
+@@ -254,12 +256,6 @@
+             err = "dflash2: tensor " + name + " is missing or has the wrong size or type";
+             return false;
+         }
+-        return true;
+-    };
+-    auto find = [&](const std::string& name, int64_t elems, uint64_t& off) {
+-        std::string type;
+-        if (!find_as(name, elems, off, type)) return false;
+-        if (type != "BF16") { err = "dflash2: tensor " + name + " is not BF16"; return false; }
+         return true;
+     };
+     // the selector's codebooks, [vocab][rank] each (the vocabulary checked at bind).  With a draft vocabulary the device
+@@ -270,11 +266,26 @@
+     {
+         const Json* t = tens->get(pred_name);
+         const Json* b = t ? t->get("bytes") : nullptr;
+-        sel_rows_ = b ? (int64_t) (b->u64() / 2 / (uint64_t) c_.rank) : 0;
+-    }
+-    const uint64_t table_bytes = (uint64_t) sel_rows_ * c_.rank * 2;
++        const Json* ty = t ? t->get("type") : nullptr;
++        selector_q4_ = ty && ty->is_string() && ty->s == "Q4_0";
++        if (selector_q4_ && c_.rank % 32) { err = "dflash2: Q4 selector rank must be a multiple of 32"; return false; }
++        const uint64_t row_bytes = selector_q4_ ? (uint64_t)c_.rank / 32 * 18 : (uint64_t)c_.rank * 2;
++        if (!b || !b->is_number() || b->u64() % row_bytes || b->u64() / row_bytes > INT_MAX) {
++            err = "dflash2: malformed selector codebook"; return false;
++        }
++        sel_rows_ = (int64_t)(b->u64() / row_bytes);
++    }
++    const uint64_t table_bytes = (uint64_t) sel_rows_ * (selector_q4_ ? c_.rank / 32 * 18 : c_.rank * 2);
+     uint64_t pred_off = 0, succ_off = 0;
+-    if (!find(pred_name, sel_rows_ * c_.rank, pred_off) || !find(succ_name, sel_rows_ * c_.rank, succ_off)) return false;
++    std::string pt, st;
++    if (!find_as(pred_name, sel_rows_ * c_.rank, pred_off, pt) ||
++        !find_as(succ_name, sel_rows_ * c_.rank, succ_off, st)) return false;
++    if (pt != st || pt != (selector_q4_ ? "Q4_0" : "BF16") ||
++        (pred_off < succ_off + table_bytes && succ_off < pred_off + table_bytes)) {
++        err = "dflash2: mismatched or overlapping selector codebooks"; return false;
++    }
++    if (selector_q4_) basalt::log::info("basalt dflash2", "selector codebooks: Q4_0 rows (%.1f MiB compressed)",
++                                       (double)(2*table_bytes)/1048576.0);
+     const auto* pred_data = reinterpret_cast<const uint16_t*>(host.data() + pred_off);
+     const auto* succ_data = reinterpret_cast<const uint16_t*>(host.data() + succ_off);
+     const uint64_t cut[2] = {std::min(pred_off, succ_off), std::max(pred_off, succ_off)};   // in the section's order
+@@ -316,10 +327,14 @@
+     };
+     auto f32 = [&](const std::string& name, int64_t elems) -> float* {
+         uint64_t off = 0;
+-        if (!find(name, elems, off)) return nullptr;
++        std::string type;
++        if (!find_as(name, elems, off, type)) return nullptr;
+         std::vector<float> v((size_t) elems);
+-        const uint16_t* src = (const uint16_t*) (host.data() + off);
+-        for (int64_t i = 0; i < elems; ++i) v[(size_t) i] = bf16_to_f32(src[i]);
++        if (type == "F32") std::memcpy(v.data(), host.data() + off, (size_t) elems * 4);
++        else if (type == "BF16") {
++            const uint16_t* src = (const uint16_t*) (host.data() + off);
++            for (int64_t i = 0; i < elems; ++i) v[(size_t) i] = bf16_to_f32(src[i]);
++        } else { err = "dflash2: invalid norm or convolution base type: " + name; return nullptr; }
+         float* d = (float*) dev((size_t) elems * 4, ok);
+         if (!ok || cudaMemcpy(d, v.data(), (size_t) elems * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+             err = "dflash2: out of device memory";
+@@ -336,7 +351,9 @@
+         uint64_t off = 0;
+         std::string type;
+         if (!err.empty() || !find_as(name, rows * K, off, type)) return m;
++        if (type == "F32") { err = "dflash2: F32 projection unsupported: " + name; return m; }
+         const uint64_t bytes = type == "BF16" ? (uint64_t) (rows * K) * 2
++                               : type == "Q4_0" ? (uint64_t) (rows * K) / 32 * 18
+                                : type == "Q8_0" ? (uint64_t) (rows * K) / 32 * 34 : (uint64_t) (rows * K) / 64 * 36;
+         uint8_t* w = at(name, off, bytes);
+         if (w == nullptr) return m;
+@@ -358,7 +375,9 @@
+             m.fmt = wg::Format::Nvfp4;
+             return m;
+         }
+-        const size_t n = (size_t) (rows * K) / 32 * 34;
++        const bool q4 = type == "Q4_0";
++        if (q4 && K % 128) { err = "dflash2: Q4 projection K must be a multiple of 128"; return m; }
++        const size_t n = (size_t) (rows * K) / 32 * (q4 ? 18 : 34);
+         if (n > q8_cap) {
+             if (q8_tmp) cudaFree(q8_tmp);
+             q8_tmp = nullptr;
+@@ -366,8 +385,9 @@
+             if (cudaMalloc(&q8_tmp, n) != cudaSuccess) { err = "dflash2: out of device memory"; return m; }
+         }
+         if (cudaMemcpy(q8_tmp, w, n, cudaMemcpyDeviceToDevice) != cudaSuccess) { err = "dflash2: load failed"; return m; }
+-        wg::q8_planes(q8_tmp, rows, K, w, nullptr);
+-        m.fmt = wg::Format::Q8;
++        if (q4) wg::q4_planes(q8_tmp, rows, K, w, nullptr);
++        else wg::q8_planes(q8_tmp, rows, K, w, nullptr);
++        m.fmt = q4 ? wg::Format::Q4 : wg::Format::Q8;
+         return m;
+     };
+     const int groups = (int) (N / c_.conv_group);
+@@ -406,7 +426,11 @@
+     }
+     if (q8_tmp) cudaFree(q8_tmp);
+     if (!err.empty()) return false;
++    for (const auto& layer : L_) if (layer.k.fmt != L_.front().k.fmt || layer.v.fmt != L_.front().v.fmt) {
++        err = "dflash2: mixed context projection formats across layers"; return false;
++    }
+     if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: load failed on the device"; return false; }
++    if (fc_.fmt == wg::Format::Q4) basalt::log::info("basalt dflash2", "Q4_0 projection tensor cores active");
+     host.clear();
+     host.shrink_to_fit();
+     // the rings: a window and a block past it, so a block's own cells never cover a position the window still reads
+@@ -473,11 +497,11 @@
+         err = "dflash2: out of device memory for its rings and scratch";
+         return false;
+     }
+-    cudaMemset(picks_, 0, (size_t) (RB + 64) * 4);
++    if(cudaMemsetAsync(picks_,0,(size_t)(RB+64)*4,own_)!=cudaSuccess) {err="dflash2: initialize picks";return false;}
+     // the window gemm's workspace: every call shape, for the most rows a call takes
+     size_t need_p = 0, need_t = 0;
+     auto need = [&](int64_t K, std::initializer_list<int64_t> rows, int T) {
+-        for (wg::Format f : {wg::Format::Bf16, wg::Format::Q8, wg::Format::Nvfp4}) {
++        for (wg::Format f : {wg::Format::Bf16, wg::Format::Q8, wg::Format::Nvfp4, wg::Format::Q4}) {
+             wg::Call cl;
+             cl.fmt = f;
+             cl.K = K;
+@@ -509,7 +533,7 @@
+         ln.ws.tickets = (int32_t*) dev(need_t * 4, ok);
+         ln.ws.partial_floats = need_p;
+         ln.ws.tickets_n = need_t;
+-        if (ok) cudaMemset(ln.ws.tickets, 0, need_t * 4);
++        if(ok && need_t && cudaMemsetAsync(ln.ws.tickets,0,need_t*4,own_)!=cudaSuccess)ok=false;
+     }
+     if (!ok) { err = "dflash2: out of device memory for its workspace"; return false; }
+     for (int k = 0; k < 2; ++k) {
+@@ -519,8 +543,12 @@
+     }
+     // the block's input rows: the anchor (set per draft), then the mask token
+     std::vector<int32_t> tk((size_t) RB, c_.mask_id);
+-    cudaMemcpy(tok_, tk.data(), (size_t) RB * 4, cudaMemcpyHostToDevice);
+-    if (cudaGetLastError() != cudaSuccess) { err = "dflash2: load failed on the device"; return false; }
++    // Explicit publication of every initialization before either lane or
++    // external verify/prompt streams can use the drafter. Keep host tk live.
++    if(cudaMemcpyAsync(tok_,tk.data(),(size_t)RB*4,cudaMemcpyHostToDevice,own_)!=cudaSuccess ||
++       cudaStreamSynchronize(own_)!=cudaSuccess || cudaStreamSynchronize(nullptr)!=cudaSuccess) {
++        err="dflash2: load initialization failed on the device";return false;
++    }
+     kernels::gqa_warmup();   // opt HD=256 NTL=2 into extended dynamic SMEM before draft graph capture
+     df_batch_graph_on_ = basalt::core::exp_flag("df_batch_graph", 1) != 0;
+     return true;
+@@ -903,7 +931,7 @@
+         draw.q_p = q_p_;
+     }
+     kernels::candidate_path(lp_, kernels::kLogprobStride, c_.top_k, selh_, pred_, succ_, c_.rank, tok_, D1, ids_, conf_, draw, s,
+-                            nullptr, nullptr, pairs_, {col_of_, pred_all_, succ_all_});
++                            nullptr, nullptr, pairs_, {col_of_, pred_all_, succ_all_, selector_q4_});
+     pdl.reset();
+     cudaMemcpyAsync(h_ids_, ids_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s);
+     cudaMemcpyAsync(h_conf_, conf_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s);
+@@ -1170,7 +1198,7 @@
+     float* pass_conf = conf_ + (size_t) out0 * (size_t) D1;
+     kernels::candidate_path_slots(lp_ + (size_t) kernels::kLogprobStride, kernels::kLogprobStride, c_.top_k, selh_ + (size_t) c_.rank,
+                                   pred_, succ_, c_.rank, tok_, D1, pass_ids, pass_conf, count, (int64_t) B * kernels::kLogprobStride,
+-                                  (int64_t) B * c_.rank, B, D1, s, {col_of_, pred_all_, succ_all_}, d_draws);
++                                  (int64_t) B * c_.rank, B, D1, s, {col_of_, pred_all_, succ_all_, selector_q4_}, d_draws);
+     cudaMemcpyAsync(h_ids_ + (size_t) out0 * D1, pass_ids, (size_t) count * D1 * 4, cudaMemcpyDeviceToHost, s);
+     cudaMemcpyAsync(h_conf_ + (size_t) out0 * D1, pass_conf, (size_t) count * D1 * 4, cudaMemcpyDeviceToHost, s);
+     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: batch draft failed on the device"; return false; }

@@ -1,0 +1,181 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -989,6 +989,13 @@
+ target_include_directories(kernels_tile PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+ target_link_libraries(kernels_tile PUBLIC core ${_gpu_runtime_target})
+ target_link_libraries(kernels PUBLIC core artifact kernels_tile)
++if(BASALT_CUDA_CC STREQUAL "86")
++  target_sources(kernels PRIVATE compat/q4s/engine/src/kernels/cuda/q4s_expert.cu compat/q4s/q4s_bridge.cu)
++  target_include_directories(kernels PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/compat/q4s/engine/include")
++  set_source_files_properties(compat/q4s/engine/src/kernels/cuda/q4s_expert.cu
++    PROPERTIES COMPILE_OPTIONS "--fmad=false;--ftz=false")
++endif()
++
+ if(BASALT_MODEL_QWEN4EXP)
+ # the tensor-core prompt attention vs the FP32 kernel and FP64 (GPU, synthetic, no model); with
+ if(BUILD_TESTING)
+@@ -1722,6 +1729,12 @@
+ target_link_libraries(dec_gdn_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+ basalt_gpu_test(NAME dec_gdn_parity COMMAND dec_gdn_parity)
+ set_tests_properties(dec_gdn_parity PROPERTIES SKIP_RETURN_CODE 77)
++add_executable(dec_gdn_a3b_parity tests/models/qwen4exp/kernels/dec_gdn_parity.cpp)
++target_compile_definitions(dec_gdn_a3b_parity PRIVATE BASALT_GDN_TEST_A3B=1)
++target_include_directories(dec_gdn_a3b_parity PRIVATE ${_gpu_include_directories})
++target_link_libraries(dec_gdn_a3b_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
++basalt_gpu_test(NAME dec_gdn_a3b_parity COMMAND dec_gdn_a3b_parity --single-parity)
++set_tests_properties(dec_gdn_a3b_parity PROPERTIES SKIP_RETURN_CODE 77)
+ # a GDN layer split by key-head group across two cards against the whole layer and a CPU reference (synthetic, GPU,
+ # no model; --bench)
+ add_executable(gdn_head_split_parity tests/models/qwen4exp/kernels/gdn_head_split_parity.cpp)
+@@ -2062,6 +2075,14 @@
+ target_include_directories(q6k_head_parity PRIVATE ${_gpu_include_directories})
+ target_link_libraries(q6k_head_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+ basalt_gpu_test(NAME q6k_head_parity COMMAND q6k_head_parity 20000 5)
++if(BASALT_CUDA_CC STREQUAL "86")
++  basalt_gpu_test(NAME q6k_head_a3b_small COMMAND q6k_head_parity --a3b 8192)
++  basalt_gpu_test(NAME q6k_head_a3b_full COMMAND q6k_head_parity --a3b 248320)
++  basalt_gpu_test(NAME q6k_head_a3b_fp16 COMMAND q6k_head_parity --a3b-fp16 8192)
++  set_tests_properties(q6k_head_a3b_small q6k_head_a3b_full q6k_head_a3b_fp16
++                       PROPERTIES TIMEOUT 240)
++endif()
++
+ 
+ # KV streaming: streamed vs resident attention, bitwise (GPU, synthetic, no model).
+ add_executable(kv_stream_parity tests/models/qwen4exp/kernels/kv_stream_parity.cpp)
+@@ -2249,6 +2270,12 @@
+ target_link_libraries(admission_floor_test PRIVATE warnings)
+ basalt_cpu_test(NAME admission_floor_test COMMAND admission_floor_test)
+ set_tests_properties(admission_floor_test PROPERTIES TIMEOUT 60)
++# Host-aware prefill plan: original Strata cost-model regression.
++add_executable(prefill_plan_test tests/program/prefill_plan_test.cpp)
++target_include_directories(prefill_plan_test PRIVATE include)
++target_link_libraries(prefill_plan_test PRIVATE warnings)
++basalt_cpu_test(NAME prefill_plan_test COMMAND prefill_plan_test)
++set_tests_properties(prefill_plan_test PROPERTIES TIMEOUT 60)
+ # the order of a SLEEP's and a WAKE's steps: sleep_order.hpp over recording steps (CPU only)
+ add_executable(sleep_order_test tests/program/sleep_order_test.cpp)
+ target_include_directories(sleep_order_test PRIVATE src/program/serve include)
+@@ -2447,6 +2474,10 @@
+ 
+ if(BASALT_MODEL_QWEN4EXP)
+ # the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
++add_executable(progress_wait_test tests/core/progress_wait_test.cpp)
++target_include_directories(progress_wait_test PRIVATE include)
++target_link_libraries(progress_wait_test PRIVATE warnings)
++basalt_cpu_test(NAME progress_wait_test COMMAND progress_wait_test)
+ add_executable(ple_reader_test tests/ngram/ple_reader_test.cpp)
+ target_include_directories(ple_reader_test PRIVATE ${_gpu_include_directories})
+ target_link_libraries(ple_reader_test PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
+@@ -3073,3 +3104,87 @@
+     basalt_cpu_test(NAME direct_file_async_test COMMAND direct_file_async_test)
+   endif()
+ endif()
++
++if(BASALT_CUDA_CC STREQUAL "86")
++  target_sources(kernels_cpu PRIVATE compat/q4s/engine/src/q4lite/q4_moe_cpu_scalar.cpp)
++  target_include_directories(kernels_cpu PRIVATE compat/q4s compat/q4s/engine/include compat/q4s/engine/src/q4lite)
++  target_include_directories(tiers PRIVATE compat/q4s compat/q4s/engine/include compat/q4s/engine/src/q4lite)
++  if(MSVC)
++    set_source_files_properties(compat/q4s/engine/src/q4lite/q4_moe_cpu_scalar.cpp PROPERTIES COMPILE_OPTIONS "/fp:strict")
++  else()
++    set_source_files_properties(compat/q4s/engine/src/q4lite/q4_moe_cpu_scalar.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
++  endif()
++  if(BASALT_MODEL_QWEN4EXP)
++    target_include_directories(model_qwen4exp_engine PRIVATE
++      "${CMAKE_CURRENT_SOURCE_DIR}/compat/q4s"
++      "${CMAKE_CURRENT_SOURCE_DIR}/compat/q4s/engine/include"
++      "${CMAKE_CURRENT_SOURCE_DIR}/compat/q4s/engine/src/q4lite")
++  endif()
++  if(BASALT_MODEL_QWEN4EXP)
++    target_include_directories(model_qwen4exp_prefill PRIVATE compat/q4s/engine/include)
++  endif()
++endif()
++
++# Native Strata reader shared by the trunk's arena and the MTP loader (SM86).
++if(BASALT_CUDA_CC STREQUAL "86")
++  file(GLOB BASALT_Q4S_ZSTD CONFIGURE_DEPENDS
++    compat/q4s/engine/third_party/zstd-dec/common/*.c
++    compat/q4s/engine/third_party/zstd-dec/decompress/*.c)
++  add_library(basalt_q4s_zstd STATIC ${BASALT_Q4S_ZSTD})
++  target_include_directories(basalt_q4s_zstd PRIVATE compat/q4s/engine/third_party/zstd-dec)
++  target_compile_definitions(basalt_q4s_zstd PRIVATE ZSTD_DISABLE_ASM=1)
++  add_library(basalt_q4s_reader STATIC compat/q4s/q4s_source.cpp compat/q4s/engine/src/artifact/strata_reader.cpp)
++  target_include_directories(basalt_q4s_reader PRIVATE compat/q4s compat/q4s/engine/include
++    compat/q4s/engine/src/q4lite compat/q4s/engine/third_party/zstd-dec)
++  target_link_libraries(basalt_q4s_reader PRIVATE basalt_q4s_zstd)
++  target_link_libraries(tiers PRIVATE basalt_q4s_reader)
++  if(BASALT_MODEL_QWEN4EXP)
++    target_link_libraries(model_qwen4exp_engine PRIVATE basalt_q4s_reader)
++  endif()
++endif()
++
++# P9 Q4S AVX2: only the pinned ISA-specific file is compiled with AVX2.
++if(BASALT_CUDA_CC STREQUAL "86")
++  target_sources(kernels_cpu PRIVATE compat/q4s/q4s_avx2_dispatch.cpp
++    compat/q4s/engine/src/kernels/cpu/q4s_avx2.cpp)
++  set_source_files_properties(compat/q4s/engine/src/kernels/cpu/q4s_avx2.cpp
++    PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
++  if(MSVC)
++    set_property(SOURCE compat/q4s/engine/src/kernels/cpu/q4s_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS /fp:strict)
++    set_source_files_properties(compat/q4s/q4s_avx2_dispatch.cpp PROPERTIES COMPILE_OPTIONS "/fp:strict")
++  else()
++    set_property(SOURCE compat/q4s/engine/src/kernels/cpu/q4s_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
++    set_source_files_properties(compat/q4s/q4s_avx2_dispatch.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
++  endif()
++  if(TARGET iq_avx2_test)
++    add_executable(q4s_avx2_rows_test tests/kernels/cpu/q4s_avx2_rows_test.cpp)
++    target_include_directories(q4s_avx2_rows_test PRIVATE compat/q4s/engine/src/q4lite
++      compat/q4s/engine/src/kernels/cpu)
++    target_link_libraries(q4s_avx2_rows_test PRIVATE kernels_cpu platform)
++    basalt_cpu_test(NAME q4s_avx2_rows_test COMMAND q4s_avx2_rows_test)
++    set_tests_properties(q4s_avx2_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2;q4s")
++  endif()
++endif()
++
++if(BASALT_CUDA_CC STREQUAL "86" AND TARGET iq_avx2_test)
++  add_executable(sm86_auto_policy_test tests/kernels/cpu/sm86_auto_policy_test.cpp)
++  basalt_cpu_test(NAME sm86_auto_policy_test COMMAND sm86_auto_policy_test)
++endif()
++
++if(BASALT_CUDA_CC STREQUAL "86" AND BASALT_MODEL_QWEN4EXP)
++  add_library(basalt_q4s_dense STATIC compat/q4s/q4s_dense_source.cpp)
++  target_include_directories(basalt_q4s_dense PRIVATE compat/q4s compat/q4s/engine/include
++    compat/q4s/engine/src/q4lite)
++  target_link_libraries(basalt_q4s_dense PRIVATE model_file basalt_q4s_reader kernels_cpu)
++  target_link_libraries(model_qwen4exp_engine PRIVATE basalt_q4s_dense)
++  if(TARGET iq_avx2_test)
++    add_executable(q4s_dense_source_test tests/core/q4s_dense_source_test.cpp)
++    target_include_directories(q4s_dense_source_test PRIVATE compat/q4s)
++    target_link_libraries(q4s_dense_source_test PRIVATE basalt_q4s_dense model_file)
++  endif()
++  if(MSVC)
++    set_source_files_properties(compat/q4s/q4s_dense_source.cpp PROPERTIES COMPILE_OPTIONS "/fp:strict")
++  else()
++    set_source_files_properties(compat/q4s/q4s_dense_source.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
++  endif()
++endif()
+diff --git a/cmake/target_arch.cmake b/cmake/target_arch.cmake
+--- a/cmake/target_arch.cmake
++++ b/cmake/target_arch.cmake
+@@ -24,13 +24,17 @@
+ set(BASALT_CUDA_CC "")
+ foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
+   string(REGEX REPLACE "[-a].*$" "" _base "${_a}")     # 120-real / 121a are still 120 / 121
+-  if(NOT _base MATCHES "^(120|121)$" OR (BASALT_CUDA_CC AND NOT _base STREQUAL BASALT_CUDA_CC))
+-    message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': basalt builds for one compute capability, 12.0 or 12.1 (peer-arch kernels are compiled separately)")
++  if(NOT _base MATCHES "^(86|120|121)$" OR (BASALT_CUDA_CC AND NOT _base STREQUAL BASALT_CUDA_CC))
++    message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': basalt builds for one compute capability, 8.6, 12.0 or 12.1 (peer-arch kernels are compiled separately)")
+   endif()
+   set(BASALT_CUDA_CC ${_base})
+ endforeach()
+ # the architecture of the targets that use the FP4 / block-scaled tensor-core instructions
+-set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}a-real")
++if(BASALT_CUDA_CC STREQUAL "86")
++  set(BASALT_CUDA_ARCH_A "86-real")
++else()
++  set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}a-real")
++endif()
+ add_compile_definitions(BASALT_CUDA_CC=${BASALT_CUDA_CC})
+ # CMake's finder looks in lib/x64 on Windows (3.31), and CUDA's windows-arm64 packages lay their import libraries in
+ # lib/arm64 beside it, so name the directory when the toolkit has one. A caller that named it is left alone.

@@ -2,6 +2,8 @@
 
 Snapshot review dated 2026-12-16. The original Ampere review files and their pinned baseline are unchanged. These additional notes help other maintainers navigate the same collection; they are not new engine releases or tested ports.
 
+See [historical local validation](docs/VALIDATION.md) for recorded passing correctness tests. Historical results are listed separately from target textual compatibility in each applicable target README.
+
 ## Overview
 
 | Target | Pinned commit | File paths present | Current groups | Manual references | Focused patches |

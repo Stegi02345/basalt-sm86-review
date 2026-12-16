@@ -11,6 +11,7 @@ This repository collects source changes for Ampere inference, with a focus on si
 
 - [Technical notes](docs/PORTING-NOTES.md): implementations, prerequisites, known limitations.
 - [Patch index](docs/PATCH-INDEX.md): links, applicable base and review status.
+- [Historical validation](docs/VALIDATION.md): recorded passing local correctness tests, scope and limitations.
 - [Provenance](docs/PROVENANCE.md): original contributors, source references and licenses.
 - [Review procedure](docs/REVIEW.md): how to reproduce the textual checks and what remains open.
 - [Manifest](manifest.json): pinned revisions, checksums, file classifications and exclusions.
@@ -23,6 +24,10 @@ Three categories of material are kept separate:
 3. **Manual reference patches**: overlapping changes expressed against original Basalt. They require manual adaptation; do not apply them directly to Ampere.
 
 The collection intentionally excludes whole-file deletions, unrelated user-interface and community-infrastructure changes, model weights, executables, logs and benchmark results. No comparative performance or quality claim is made. Some optional paths are experimental; see the technical notes before enabling them.
+
+## Historical validation
+
+Recorded local component tests passed for grouped IQ (1,008 bitwise cases), HC8 fused routing (64), HC8 paired down (40), QSA quad projection (8), fused Norm/RoPE (36), K8V4 attention (9 numerical cases), fused PCIe staging (direct and graph), and the standalone native Strata reader (379 samples). See [historical validation](docs/VALIDATION.md) for precise scope and evidence. These passes do not certify another fork or later changes.
 
 ## License and reuse
 

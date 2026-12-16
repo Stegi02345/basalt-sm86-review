@@ -7,6 +7,10 @@ The collection is a Basalt integration of existing Strata concepts, not a propos
 
 [Full machine-readable inventory](inventory.json) | [Common technical notes](../../docs/PORTING-NOTES.md) | [Provenance](../../docs/PROVENANCE.md) | [Patch index](../../docs/PATCH-INDEX.md)
 
+## Historical local validation
+
+[Recorded passing tests and evidence](../../docs/VALIDATION.md) are from the local SM86 development stages, not this target fork. A historical PASS indicates the stated tested implementation worked within its recorded scope. It does not imply the patch can be applied without adaptation or that this target was tested at runtime.
+
 ## Review status
 
 Different engine architecture: none of the 260 selected Basalt review paths occur at the same path. A direct patch check would be misleading and was not performed. The links below are navigation evidence, not a complete feature audit.

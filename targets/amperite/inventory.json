@@ -1,0 +1,1923 @@
+{
+  "id": "amperite",
+  "repo": "Artiik373/amperite",
+  "branch": "main",
+  "head": "5430fa9259f7f10999f80bfd2264b64f9ff1e64a",
+  "commit_date": "2026-12-16T12:06:49Z",
+  "archived": false,
+  "path_overlap": 174,
+  "total_review_files": 260,
+  "qwen4exp_paths": 552,
+  "mode": "exact snapshot, textual patch check",
+  "source": "GitHub archive",
+  "files": [
+    {
+      "path": "CMakeLists.txt",
+      "topic": "01-build",
+      "state": "divergent",
+      "target_sha256": "99524e4591bc0cda4ddd9c6a40d798971934bbe71932b0b5b1e2683270d0fe35"
+    },
+    {
+      "path": "cmake/target_arch.cmake",
+      "topic": "01-build",
+      "state": "divergent",
+      "target_sha256": "61f7130fdbec3bbd868f3f60807ad696ccef4aef8c1b62bd8d2f64e4498bda45"
+    },
+    {
+      "path": "compat/q4s/CMakeLists.txt",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/LICENSE",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/include/strata/artifact/strata_layout.hpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/include/strata/artifact/strata_reader.hpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/include/strata/core/q4s_header.hpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/include/strata/kernels/q4s_expert.hpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/src/artifact/strata_reader.cpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/src/kernels/cpu/q4s_avx2.cpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/src/kernels/cpu/q4s_cpu_kern.hpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/src/kernels/cuda/q4s_expert.cu",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/src/kernels/q4s_parity.cpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/src/q4lite/q4_codec.hpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/src/q4lite/q4_moe_cpu.hpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/src/q4lite/q4_moe_cpu_rdna23_kern.hpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/src/q4lite/q4_moe_cpu_scalar.cpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/LICENSE",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/common/allocations.h",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/common/bits.h",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/common/bitstream.h",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/common/compiler.h",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/common/cpu.h",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/common/debug.c",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/common/debug.h",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/common/entropy_common.c",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/common/error_private.c",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/common/error_private.h",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/common/fse.h",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/common/fse_decompress.c",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/common/huf.h",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/common/mem.h",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/common/portability_macros.h",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/common/xxhash.c",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/common/xxhash.h",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/common/zstd_common.c",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/common/zstd_deps.h",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/common/zstd_internal.h",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/common/zstd_trace.h",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/decompress/huf_decompress.c",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/decompress/zstd_ddict.c",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/decompress/zstd_ddict.h",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/decompress/zstd_decompress.c",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/decompress/zstd_decompress_block.c",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/decompress/zstd_decompress_block.h",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/decompress/zstd_decompress_internal.h",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/zstd.h",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/engine/third_party/zstd-dec/zstd_errors.h",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/q4s_avx2_dispatch.cpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/q4s_avx2_dispatch.hpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/q4s_blob_layout.hpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/q4s_blob_layout_test.cpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/q4s_bridge.cu",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/q4s_dense_source.cpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/q4s_dense_source.hpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/q4s_direct_source_test.cpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/q4s_export.cpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/q4s_native_index.cpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/q4s_source.cpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/q4s_source.hpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "compat/q4s/test_source.py",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "include/basalt/core/conversation_buffer.hpp",
+      "topic": "07-memory-runtime",
+      "state": "identical to original Basalt",
+      "target_sha256": "d5f5058b4159a1bc96e7a488533787e79368a3339ee8ced70f015a0967ca4f0d"
+    },
+    {
+      "path": "include/basalt/core/model_file.hpp",
+      "topic": "07-memory-runtime",
+      "state": "divergent",
+      "target_sha256": "5fa6bb4fad3cb679978ed2e0cea92acea75e45550613f203d92163c06c7dc7c3"
+    },
+    {
+      "path": "include/basalt/core/progress_wait.hpp",
+      "topic": "07-memory-runtime",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "include/basalt/core/virtual_reads.hpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "include/basalt/kernels/cpu/expert_layout.hpp",
+      "topic": "02-expert-staging",
+      "state": "identical to original Basalt",
+      "target_sha256": "98986cb9ace8af29465eb807f48d5390b00fd4ffb7b1ef1f366d89d13748d90a"
+    },
+    {
+      "path": "include/basalt/kernels/dense_ops.hpp",
+      "topic": "10-shared-kernels",
+      "state": "identical to original Basalt",
+      "target_sha256": "7287355d7a1f9851805277fa71fe5abf60e2d2e7b06af1aafa8799ac481778f9"
+    },
+    {
+      "path": "include/basalt/kernels/fp8_ampere/fp8_gemm.cuh",
+      "topic": "03-prefill-cuda",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "include/basalt/kernels/fp8_ampere/gr_up_mix.cuh",
+      "topic": "03-prefill-cuda",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "include/basalt/kernels/gdn_window.hpp",
+      "topic": "03-prefill-cuda",
+      "state": "identical to original Basalt",
+      "target_sha256": "7fde9176095d1698e45bfa157038d62ab0c9df1a67765e4d47c543f212294872"
+    },
+    {
+      "path": "include/basalt/kernels/narrow_bf16.cuh",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "69feebbd8bab394785bb1880a2569e23344684b567f9bc399df00a665bfd3790"
+    },
+    {
+      "path": "include/basalt/kernels/q4s_bridge.hpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "include/basalt/kernels/window_gemm.hpp",
+      "topic": "10-shared-kernels",
+      "state": "identical to original Basalt",
+      "target_sha256": "d6308dc7ad28e014b87548f5df769b658f2174603616df54ce9b3028d50f2dcc"
+    },
+    {
+      "path": "include/basalt/models/qwen4exp/decode/dflash2.hpp",
+      "topic": "05-speculation",
+      "state": "divergent",
+      "target_sha256": "9b4d1709b000ba20b65498129f4e9aa8dacc80d066cbadc356b1c8372bcab139"
+    },
+    {
+      "path": "include/basalt/models/qwen4exp/decode/kv_arena.hpp",
+      "topic": "04-attention-kv",
+      "state": "divergent",
+      "target_sha256": "4fdd31a997780d741f253c755e794273a8d999e0e14ee9c4006f76fc4918d73d"
+    },
+    {
+      "path": "include/basalt/models/qwen4exp/decode/layer.hpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "ea361e19e3c7a82f0d8cc518294d9891820c7d859f7b911f723b549664f5d428"
+    },
+    {
+      "path": "include/basalt/models/qwen4exp/decode/mtp.hpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "08dc85d04a8662079fa76c6429d1bef7a86458db060b853f57810c9e2da2c6b5"
+    },
+    {
+      "path": "include/basalt/models/qwen4exp/decode/sm86_iq_stage.hpp",
+      "topic": "02-expert-staging",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "include/basalt/models/qwen4exp/decode/verify.hpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "72f5a6af2363410e4aec3b3bff244bc6d2b6d05a7cc565baa44ad4dc9a42c445"
+    },
+    {
+      "path": "include/basalt/models/qwen4exp/kernels/dec_moe.hpp",
+      "topic": "02-expert-staging",
+      "state": "divergent",
+      "target_sha256": "019ef82f05fad60afce2709c9254ada100ff6ac734e23925cc86b8e51c89a62f"
+    },
+    {
+      "path": "include/basalt/models/qwen4exp/kernels/dense_tc.hpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "b8d4b46a473bcf3bb98f10edd207b17c876cd920ea7413eb8808886610bc128e"
+    },
+    {
+      "path": "include/basalt/models/qwen4exp/kernels/fused_gr.hpp",
+      "topic": "10-shared-kernels",
+      "state": "identical to original Basalt",
+      "target_sha256": "010a6444df5f8b63101f66422b69b6ae7fce8dd79888236f6564032eeeae70a1"
+    },
+    {
+      "path": "include/basalt/models/qwen4exp/kernels/native_ple_postops.hpp",
+      "topic": "03-prefill-cuda",
+      "state": "identical to original Basalt",
+      "target_sha256": "7a03916f858970230ae2fc0a770e3bf463f948f67429d41877c9c9b9b3bee629"
+    },
+    {
+      "path": "include/basalt/models/qwen4exp/kernels/ngram.hpp",
+      "topic": "05-speculation",
+      "state": "divergent",
+      "target_sha256": "10bddc9ff5201cdab9b071e35d0efc40376ec7a79830477a8acc58649e566864"
+    },
+    {
+      "path": "include/basalt/models/qwen4exp/kernels/ple_dev.hpp",
+      "topic": "03-prefill-cuda",
+      "state": "identical to original Basalt",
+      "target_sha256": "05f5557a35d2485c71f6820a19952599407eb511f5dd77f712536be6339d143d"
+    },
+    {
+      "path": "include/basalt/models/qwen4exp/kernels/q6k_head.hpp",
+      "topic": "10-shared-kernels",
+      "state": "identical to original Basalt",
+      "target_sha256": "2da4f218cbfb6d01a355f533d6c8f2f4675d38ed512b9c65a0ccf3a769900167"
+    },
+    {
+      "path": "include/basalt/models/qwen4exp/kernels/qsa_select.hpp",
+      "topic": "04-attention-kv",
+      "state": "identical to original Basalt",
+      "target_sha256": "28804e337ad4d377968851b328a4db65dd89cef6e3506ea1aa47d3a1581f52d7"
+    },
+    {
+      "path": "include/basalt/models/qwen4exp/kernels/qsa_ward_sm86.hpp",
+      "topic": "04-attention-kv",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "include/basalt/models/qwen4exp/options.hpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "10035d7ab38223b2f6f667765eba26a1328ca32ef82aa68e0c552b9a5658222d"
+    },
+    {
+      "path": "include/basalt/models/qwen4exp/prefill/gemm.hpp",
+      "topic": "03-prefill-cuda",
+      "state": "identical to original Basalt",
+      "target_sha256": "c05876fa5f82a6738697dfc6eea856db6e0b459d57c849289d8124501a886956"
+    },
+    {
+      "path": "include/basalt/models/qwen4exp/prefill/prefill.hpp",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "bbc4caaabc3780d9c94b94083b8def82f76d3efe39e1cb30e39ba11a97a851d7"
+    },
+    {
+      "path": "include/basalt/ngram/ple_reader.hpp",
+      "topic": "05-speculation",
+      "state": "divergent",
+      "target_sha256": "cbf77247e1f71bacf9b87b6abb144562d82c2e54bf39a24474bcb15f31b0e7c0"
+    },
+    {
+      "path": "include/basalt/program/prefill_plan.hpp",
+      "topic": "08-integration",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "include/basalt/spec/draft_policy.hpp",
+      "topic": "05-speculation",
+      "state": "identical to original Basalt",
+      "target_sha256": "ca2db6548d342163e4983d739e33ca72c29f4a0552b8fb394a3f7c2ecc3bd9dc"
+    },
+    {
+      "path": "serve/engine/process.py",
+      "topic": "08-integration",
+      "state": "divergent",
+      "target_sha256": "05e3bfa93d18d0974e7190d8b7997b431f8990ecfa3a5327568febd0a09454f1"
+    },
+    {
+      "path": "src/core/expert_source.cpp",
+      "topic": "02-expert-staging",
+      "state": "divergent",
+      "target_sha256": "2a0354cc9eb076a4bd8c32434ead28a7b173e4ec0a8fa36fce37dbebf9c37ce5"
+    },
+    {
+      "path": "src/core/host_range_lock.cpp",
+      "topic": "07-memory-runtime",
+      "state": "identical to original Basalt",
+      "target_sha256": "42c37b6451ae2f52c7219320404271f432cbd08a8b2b2fd6d5d6505df8ed87a0"
+    },
+    {
+      "path": "src/core/loader.cpp",
+      "topic": "07-memory-runtime",
+      "state": "divergent",
+      "target_sha256": "a6205cc4666d35eb5e20aeba1ab6e57e6185a5e8fab423659c4743ee76cb369b"
+    },
+    {
+      "path": "src/core/model_file.cpp",
+      "topic": "07-memory-runtime",
+      "state": "divergent",
+      "target_sha256": "c18d9983686c6df29df38850b8d79e19934809d4b9488e9902cbbe7830216aee"
+    },
+    {
+      "path": "src/kernels/cpu/expert_layout.cpp",
+      "topic": "02-expert-staging",
+      "state": "identical to original Basalt",
+      "target_sha256": "882e41a228050879d18bfa9029541cf8cedc4b4aad2457312deed41e45ff906e"
+    },
+    {
+      "path": "src/kernels/cpu/native_expert.cpp",
+      "topic": "02-expert-staging",
+      "state": "divergent",
+      "target_sha256": "74e929845d2696899c0b531402cae0d2f9e2d29638bb52a2b8e6737cc73e4f4d"
+    },
+    {
+      "path": "src/kernels/cuda/dense_ops.cu",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "5e7696e4ca58bc0666f940320e8fbb64a6683bfad95a8d10309bf6c0b02fa0e4"
+    },
+    {
+      "path": "src/kernels/cuda/expert_tile.cuh",
+      "topic": "02-expert-staging",
+      "state": "divergent",
+      "target_sha256": "e62e26bd506ae63ee2a7f21a9f80644b0f35d339a18996dc274b47fe98a17428"
+    },
+    {
+      "path": "src/kernels/cuda/fp4_cvt.cuh",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "d70af9b941d4c725f93c3c09d70bfffe03e9c60ab31708d0771eb0a3ff8aedbd"
+    },
+    {
+      "path": "src/kernels/cuda/fp8_gemm.cu",
+      "topic": "03-prefill-cuda",
+      "state": "identical to original Basalt",
+      "target_sha256": "ef08f5d2f4c9ad063d82c92d8ba036f89285c6fcabb50bc722752ec2dd335e54"
+    },
+    {
+      "path": "src/kernels/cuda/gdn_prompt.cu",
+      "topic": "03-prefill-cuda",
+      "state": "identical to original Basalt",
+      "target_sha256": "25f4c253c06227d5fb2738d8a109fec49f732bd9e133c82af883d043ce0ec63b"
+    },
+    {
+      "path": "src/kernels/cuda/gdn_window.cu",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "f1588395c7ff42728204d01d6e2427deeefaff2fd9f66f1f611fdc722eeab8aa"
+    },
+    {
+      "path": "src/kernels/cuda/gu2.cuh",
+      "topic": "02-expert-staging",
+      "state": "divergent",
+      "target_sha256": "db381c76760f3c233b48967ede663e5b9f73d92a9aac3109bde575a3e6de0d85"
+    },
+    {
+      "path": "src/kernels/cuda/iq_kernels.cu",
+      "topic": "02-expert-staging",
+      "state": "divergent",
+      "target_sha256": "50272469f1bdbc5b0bf6edd0faeeec3f1f34cfbe00d4b6fa245c368c9ca1a5b4"
+    },
+    {
+      "path": "src/kernels/cuda/iq_swapab_sm86.cuh",
+      "topic": "02-expert-staging",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "src/kernels/cuda/native_bf16.cu",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "d10648ae3a3fdf08ddf1a5e12ec45bd839391094c28c13b90a0d21ec5e993dd8"
+    },
+    {
+      "path": "src/kernels/cuda/native_mmvq.cu",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "dbe6a481e4faecb649b687a469d2650bc900ed8d6aa40fea7b522d75363e5726"
+    },
+    {
+      "path": "src/kernels/cuda/window_gemm.cu",
+      "topic": "10-shared-kernels",
+      "state": "identical to original Basalt",
+      "target_sha256": "80eeb192321e37a884569a984990e486728b8ddedcdba567c717ce0225a66e9c"
+    },
+    {
+      "path": "src/kernels/cuda/window_gemm.cuh",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "53246c76f9c1b95fc24cd6f04dc1418a4740d42e959fb0ab9be77e1db27e90bf"
+    },
+    {
+      "path": "src/kernels/cuda/window_gemm_f8.cu",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "75ee240493a13a9a6807abc1260531670a19e4834e60e4aac6bb62367473ce3b"
+    },
+    {
+      "path": "src/kernels/cuda/window_gemm_kernels.hpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "686216b6e48c0006cf8688e3146799c1b6dcc1e0d4a5ed9685311e301b6049f5"
+    },
+    {
+      "path": "src/models/qwen4exp/conversation/conversation_snapshot.cpp",
+      "topic": "07-memory-runtime",
+      "state": "divergent",
+      "target_sha256": "70a831316ad1b896119ec53d6d62bbdf1b9b019266ccc229fb3962cd0e1c7bd7"
+    },
+    {
+      "path": "src/models/qwen4exp/conversation/conversation_state.cpp",
+      "topic": "07-memory-runtime",
+      "state": "divergent",
+      "target_sha256": "ac492f9ca8c7780db50f3ec54bd564322a97426bce0edafadc797cdff051f255"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/dflash2.cpp",
+      "topic": "05-speculation",
+      "state": "divergent",
+      "target_sha256": "dee571d6fe44dd5150e5e21b8156594591a9b9e8698f81f2275ac0202f6644ac"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/expert_dispatch.cpp",
+      "topic": "02-expert-staging",
+      "state": "divergent",
+      "target_sha256": "84ed6a9f5e0b34c5792aa6daf1285b994d613ee8403c1297dcc38c5728bc7584"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/kv_arena.cpp",
+      "topic": "04-attention-kv",
+      "state": "divergent",
+      "target_sha256": "c7110eb1574a11d27173a5eb70cc34c7f460e006cba0af1b7e5671a00c5b7cd2"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/layer.cpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "63d0489f3ca31b320d75bcac9c6aee343a4d5f5f36fa474d2c59c55a0d5c02d3"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/mtp/common.hpp",
+      "topic": "05-speculation",
+      "state": "divergent",
+      "target_sha256": "60ef2c3f6aa37aad0fb3275bf39fbc30ac17e0f82cb5555aeea6379ba9983efa"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/mtp/forward.cpp",
+      "topic": "05-speculation",
+      "state": "divergent",
+      "target_sha256": "07dfb9a173674f262d6fadd4524e6c2eda9082b29af8dc0a09621d8e9bb748fd"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/mtp/head.cpp",
+      "topic": "05-speculation",
+      "state": "divergent",
+      "target_sha256": "7dab8e60c01b09600d04c48cdaed482fbee160f2482cd15616b68b33535c44a4"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/mtp/load.cpp",
+      "topic": "05-speculation",
+      "state": "divergent",
+      "target_sha256": "9b9e4a836054de179507d92f313baba339dcc448a7b29db78448bd5d2d10356e"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/mtp/tensors.cpp",
+      "topic": "05-speculation",
+      "state": "divergent",
+      "target_sha256": "c6649d141dc05ae8161be302f15b3aaa0872d6347f35f1309a8547ee81a079de"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/native_head.cpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "96c957f6634b2bfbe73544f188e3261b41eaed48822b6a9d2793eab0c284e155"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/verify/batch_sessions.cpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "83023ad26411643531eef505f414b61097cc8262e8cff4adc9b22a5192b01e64"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/verify/execution.cpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "f65f35ce6cf0e779c8f0414859287cb056fcee7b326d8460845896b7195b1cc8"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/verify/expert_execution.cpp",
+      "topic": "02-expert-staging",
+      "state": "identical to original Basalt",
+      "target_sha256": "817e717127a3aa44fc0dfec3a1dc308e4d1e2ccabb6a2386bd477f8a3f7cefd1"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/verify/expert_plan.cpp",
+      "topic": "02-expert-staging",
+      "state": "identical to original Basalt",
+      "target_sha256": "79ebb4e7135c4890acaf7aa56432a1534f56af75354c0d732cd71fa053db4216"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/verify/expert_plan.hpp",
+      "topic": "02-expert-staging",
+      "state": "divergent",
+      "target_sha256": "9524757b0ed8dc766ea8090920af9803a608f5aa4b3a07b63a9ce9ffd28d6e12"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/verify/expert_resources.cpp",
+      "topic": "02-expert-staging",
+      "state": "divergent",
+      "target_sha256": "6ff27af905610a32b1414832e4e807af1b73fb36aca7c53cf5cb422d6c9a8aec"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/verify/lifecycle.cpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "1d9bc9699d4ea835415a1df9fb0393979c5ddd4bea56e1dd16910e739a13c76b"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/verify/projection.cpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "e5ba2e470113e85e5872739139aceff92330752d7f3061fdf060a8612bab1a54"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/verify/record.hpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "76d1c80ae94014a926f54c891b9e5749cb4e0b958b856160588b9b46dfad430b"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/verify/record_gdn.cpp",
+      "topic": "03-prefill-cuda",
+      "state": "identical to original Basalt",
+      "target_sha256": "88fac0441949a86071a0137d5d55458c86288894e4dc049f14f764cb634dc61a"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/verify/record_head.cpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "7e1094ec325de1a7b1efa1c8260f6b6434b9bbec276e58b1d25f810971b6572b"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/verify/record_inputs.cpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "0946114251a61345ab8125e9bfa7945f525fa890c7a44668b4ba95993fe27cf0"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/verify/record_layer.cpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "67668879dc8c1729a8045f0af733fe878ecd40f84167eeb4a4947e46518e5e5b"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/verify/record_moe.cpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "6699fde4cf6d7e6e1003ae88368e51aea02256e7f5aa12905c951d2a5f86d9d5"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/verify/record_qsa.cpp",
+      "topic": "04-attention-kv",
+      "state": "divergent",
+      "target_sha256": "61d54cead4b080b9efac41877e343cc033342919a580123686201b5424c30164"
+    },
+    {
+      "path": "src/models/qwen4exp/decode/verify/sm86_more.hpp",
+      "topic": "10-shared-kernels",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "src/models/qwen4exp/decode/verify/sm86_ple_compact.hpp",
+      "topic": "03-prefill-cuda",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/attn_chain_kernel.cuh",
+      "topic": "10-shared-kernels",
+      "state": "identical to original Basalt",
+      "target_sha256": "93c10e9ab59047f4fed44c681d7f0c12d9490b80c599c5a672c56996ccdb2fdf"
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/dec_moe.cuh",
+      "topic": "02-expert-staging",
+      "state": "divergent",
+      "target_sha256": "47127997874df89321b127662819af1a71971432bafab77cf501e0bc0fb6908a"
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/dec_moe_host.cuh",
+      "topic": "02-expert-staging",
+      "state": "divergent",
+      "target_sha256": "650e8cb7cc612e6c0d228bb8b12692903eb36318f578c426911cf3c6a58459e0"
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/dec_moe_kernels.cuh",
+      "topic": "02-expert-staging",
+      "state": "divergent",
+      "target_sha256": "20568aa024adfd37504f614329cbc9990cdb00aaa5b4cb5c12a484304eca90c0"
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/dec_moe_vram.cu",
+      "topic": "02-expert-staging",
+      "state": "identical to original Basalt",
+      "target_sha256": "e09d7fb2f8189c3d72011219dca51e0d0a32a784ceee67086af921cfc54495bd"
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/dense_tc.cu",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "bf2246ce35637a14dc95ab0bc3704c03e251c30d5e1129aef69c494644fddac1"
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/hc8_gr.cu",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "4cbff31baa802c96b3dde7c27f905935548edfbed879fc22419f06e35e2be360"
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/hc_fp8_mix.cu",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "f08e02b693d003577fd69e17af15c4b19573f88305e2777ed6a8daa0b506b4d3"
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/hc_fused.cu",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "a69488a686cfcb2b29c4728eb4e5d87921ab1f8c2388c0485ecb7bfda2a5b1f6"
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/mid_chain.cu",
+      "topic": "10-shared-kernels",
+      "state": "identical to original Basalt",
+      "target_sha256": "784415aa8298245cb5696f65a65685b16624cfecdc7d6ebb1151906826ad1fcb"
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/native_ple_postops.cu",
+      "topic": "03-prefill-cuda",
+      "state": "identical to original Basalt",
+      "target_sha256": "a3c15556c1409462dbb1ea39c4a291351aa549975f0e19b1860d1c55fe724414"
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/native_ple_postops_body.inc",
+      "topic": "03-prefill-cuda",
+      "state": "identical to original Basalt",
+      "target_sha256": "2b3038f20779f45f892166217c7b5aa96380c34e3aec253be9671ab71dfe4c4e"
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/native_rope.cu",
+      "topic": "04-attention-kv",
+      "state": "identical to original Basalt",
+      "target_sha256": "fcff1d3745db21f5acbe11c167f7e32b5208b9a514d7353ec5cf51ac6308d909"
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/ngram.cpp",
+      "topic": "05-speculation",
+      "state": "divergent",
+      "target_sha256": "3047ffbea2807e9ad3fd3282d846a934c8f343ffba19181f31f5d2323477265e"
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/ple_dev.cu",
+      "topic": "03-prefill-cuda",
+      "state": "identical to original Basalt",
+      "target_sha256": "49aaa82cb40d26aa527793dac38cc9b3cc97173625a355b6843cea2092940b00"
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/q6k_head.cu",
+      "topic": "10-shared-kernels",
+      "state": "identical to original Basalt",
+      "target_sha256": "78926d663d46bd55f6f3a6ef64f76872ec3d68f3eea7b35150a900e683a0b542"
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/qsa_decode_attn.cu",
+      "topic": "04-attention-kv",
+      "state": "identical to original Basalt",
+      "target_sha256": "e4c760dad310200ecfbb2b88f282b1a2351ea5fb4b7159638a9e52e588baf4ae"
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/qsa_decode_attn_body.inc",
+      "topic": "04-attention-kv",
+      "state": "divergent",
+      "target_sha256": "7f680b72ef919f33a41bd4dec3879461ead3497a37f6e9ae637cad023428e8c5"
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/qsa_k8v4_imma_sm86.inc",
+      "topic": "04-attention-kv",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/qsa_lsa_sm86.inc",
+      "topic": "04-attention-kv",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/qsa_prompt_attn_body.inc",
+      "topic": "04-attention-kv",
+      "state": "divergent",
+      "target_sha256": "1a4f786c63d2adec0652c93adcb4f7a27e4e218d94df6fa6f92733c888238341"
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/qsa_select.cu",
+      "topic": "04-attention-kv",
+      "state": "divergent",
+      "target_sha256": "4d37da66b2caab1c317f2d5ebfa2f851902d7beda9e43206c666147b1ced4f7a"
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/qsa_ward_sm86.inc",
+      "topic": "04-attention-kv",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/shared_expert.cu",
+      "topic": "02-expert-staging",
+      "state": "identical to original Basalt",
+      "target_sha256": "f0e8080238984c23e1b3a431b6ebf32ec88a644fa5df8d3806760d5de27ab91d"
+    },
+    {
+      "path": "src/models/qwen4exp/kernels/verify_kernels.cu",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "d1c6aec64a90dfa2f87adef51f6e05b927ffa7dc04b35c8c25c685768da7963c"
+    },
+    {
+      "path": "src/models/qwen4exp/load/cache_size.cpp",
+      "topic": "07-memory-runtime",
+      "state": "divergent",
+      "target_sha256": "e1c7d953204c90df7f2c48ed2a10acde6aa2c4ac4d32f670fc489627b547bcb5"
+    },
+    {
+      "path": "src/models/qwen4exp/load/context.hpp",
+      "topic": "07-memory-runtime",
+      "state": "divergent",
+      "target_sha256": "fd5e7b5839e057058e4455681098669c088c9d72cbeff8096082dda9e84fb9aa"
+    },
+    {
+      "path": "src/models/qwen4exp/load/engine_run.cpp",
+      "topic": "07-memory-runtime",
+      "state": "divergent",
+      "target_sha256": "55b24c397a8fe0c217b4c1eb5cf2a1761e0ef27cbddd268e693ea19581696938"
+    },
+    {
+      "path": "src/models/qwen4exp/load/resident_load.cpp",
+      "topic": "07-memory-runtime",
+      "state": "divergent",
+      "target_sha256": "e34b201375d3cc60db778f3478764d1ef9e8546daffa0b508cb08902d1a06d4f"
+    },
+    {
+      "path": "src/models/qwen4exp/load/resident_plan.cpp",
+      "topic": "07-memory-runtime",
+      "state": "divergent",
+      "target_sha256": "019770092b4ef7d81a651a3722739cd3f97213e3586c30896aab7f8842e2b3f9"
+    },
+    {
+      "path": "src/models/qwen4exp/load/sessions.cpp",
+      "topic": "07-memory-runtime",
+      "state": "divergent",
+      "target_sha256": "bb2bb27addb8c06559d3bc8db5c1c7994ef4c376eda80caf3e29a022faa7bb2a"
+    },
+    {
+      "path": "src/models/qwen4exp/load/sm86_auto_policy.hpp",
+      "topic": "07-memory-runtime",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "src/models/qwen4exp/load/sm86_auto_runtime.hpp",
+      "topic": "07-memory-runtime",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "src/models/qwen4exp/load/vision.cpp",
+      "topic": "07-memory-runtime",
+      "state": "divergent",
+      "target_sha256": "a919d8f4823b49ee704340beb2ab2af8b444134b675579c4c159e0407e95e0ee"
+    },
+    {
+      "path": "src/models/qwen4exp/load/weights.cpp",
+      "topic": "07-memory-runtime",
+      "state": "divergent",
+      "target_sha256": "24ceceeb75faf7a81bb25b4fbb955ee8d5daae0cfe64c8c867b700b9c3982875"
+    },
+    {
+      "path": "src/models/qwen4exp/prefill/ahead.cpp",
+      "topic": "03-prefill-cuda",
+      "state": "identical to original Basalt",
+      "target_sha256": "08431e14b522f26ce0e84765d1098a20b516166e0d68fd96b45d701427573de3"
+    },
+    {
+      "path": "src/models/qwen4exp/prefill/common.hpp",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "f0fd10f188e4ed59cb334de2f38833a3c5aa184ffd9acc32354715d04752044e"
+    },
+    {
+      "path": "src/models/qwen4exp/prefill/cpu_experts.cpp",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "21a52fc36b5b39973a291312b179be0468836db228b720c0c0db2bea4cd38b85"
+    },
+    {
+      "path": "src/models/qwen4exp/prefill/expert_mmq.cpp",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "ffbe4cabe9064b24fa9a028b3601aba2e436f206fb949cb87a123096b3b70041"
+    },
+    {
+      "path": "src/models/qwen4exp/prefill/expert_stream.cpp",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "49d7acd2569eb6d60bf2990c4cffec1cc21fd85ecf6ef1a7bf9afa60002ac59b"
+    },
+    {
+      "path": "src/models/qwen4exp/prefill/experts.cpp",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "c9b4167fdb03a0fa52cfa32b1e632e0387eb14d0ddd9ee6b58c51d6a46633f36"
+    },
+    {
+      "path": "src/models/qwen4exp/prefill/experts.hpp",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "659c65a8c0357a0928fa25a1f57d1ba902fb5036d43f96b52bca85204ccfdc14"
+    },
+    {
+      "path": "src/models/qwen4exp/prefill/gdn.cpp",
+      "topic": "03-prefill-cuda",
+      "state": "identical to original Basalt",
+      "target_sha256": "5cc9fbdef89faf23d23484bc024737fe5281509c3dd5d0c8270db5da66f8f44f"
+    },
+    {
+      "path": "src/models/qwen4exp/prefill/gemm.cu",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "4268cfa0ecf06441d6a0d1fc7921bee77a38d09bf4b8ef5d93e5eb58756a7906"
+    },
+    {
+      "path": "src/models/qwen4exp/prefill/inputs.cpp",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "1fbd857d2021b8faf3b0a9e0d92ef867dc0ffdc6ed0fe98efe2707b622b1a62f"
+    },
+    {
+      "path": "src/models/qwen4exp/prefill/kernels.cu",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "1f714cee26c867f55090f6dfecfb95f8819a5239299b61567ce76f43c680717d"
+    },
+    {
+      "path": "src/models/qwen4exp/prefill/kernels_body.inc",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "bed80102ea8a183fc30f64502660770214760b6d45561fd85da5b620b854bf8d"
+    },
+    {
+      "path": "src/models/qwen4exp/prefill/layout.cpp",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "1127ca173fbe5c557338a10ec708ac54b09cb452987409bd5bfcca63cbcca10a"
+    },
+    {
+      "path": "src/models/qwen4exp/prefill/layout.hpp",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "01c679106095c77d212adf25ad985ff3b5228a869a71d913b94f4dfbbe3f25ff"
+    },
+    {
+      "path": "src/models/qwen4exp/prefill/lifecycle.cpp",
+      "topic": "03-prefill-cuda",
+      "state": "identical to original Basalt",
+      "target_sha256": "1818466d7dd909e4afecbf0096d48d8e2536b30298c14b1b66ce8b62047e72d5"
+    },
+    {
+      "path": "src/models/qwen4exp/prefill/ple.cpp",
+      "topic": "03-prefill-cuda",
+      "state": "identical to original Basalt",
+      "target_sha256": "ae5a036975ecc985f1574c448d3aa3517106a2ff54478d5ec88ccdad8823e8c3"
+    },
+    {
+      "path": "src/models/qwen4exp/prefill/projection.cpp",
+      "topic": "03-prefill-cuda",
+      "state": "identical to original Basalt",
+      "target_sha256": "05f86d73658c3c67fb82b459e05b288242561390e06ec11f6acd1082b8ee0529"
+    },
+    {
+      "path": "src/models/qwen4exp/prefill/qsa.cpp",
+      "topic": "04-attention-kv",
+      "state": "divergent",
+      "target_sha256": "2625f6dd99f45a27aaf200c7b63359844895a994cc7bd53be46e4d83fb144c04"
+    },
+    {
+      "path": "src/models/qwen4exp/prefill/run.cpp",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "62b73a39960681804e4bf33873c3302ba456f38fb07724d08878cb85c0d589b1"
+    },
+    {
+      "path": "src/models/qwen4exp/prefill/run.hpp",
+      "topic": "03-prefill-cuda",
+      "state": "identical to original Basalt",
+      "target_sha256": "d5b5cc5d34d5fd331f148ee8181035bc57e6334a948a65ef4318679c5dcf68ca"
+    },
+    {
+      "path": "src/models/qwen4exp/prefill/sm86_ple_prefill.hpp",
+      "topic": "03-prefill-cuda",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "src/models/qwen4exp/prefill/state.hpp",
+      "topic": "03-prefill-cuda",
+      "state": "identical to original Basalt",
+      "target_sha256": "a1ab0db5f5f0f2fd92ccc2929207deab385ae0b478d1b526baf0c5ad405ce04c"
+    },
+    {
+      "path": "src/models/qwen4exp/serve/admission.hpp",
+      "topic": "10-shared-kernels",
+      "state": "identical to original Basalt",
+      "target_sha256": "e4fbd6892d1c1eb85008e9c09ff858a5a80aed0742dceed5d4b0dc4910cf9670"
+    },
+    {
+      "path": "src/models/qwen4exp/serve/batch.cpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "3776208e10538e2ac434a05f1f3a30f8ea04a82b2ebcea977bfbb450e681d3b6"
+    },
+    {
+      "path": "src/models/qwen4exp/serve/commands.cpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "a11bc9ef7f527b137164e652fbbe5645545ef5ef9fff2fe73d5075c3be804e38"
+    },
+    {
+      "path": "src/models/qwen4exp/serve/engine.hpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "42ee930fdee563cbe812aaced2b46ae02f954322f6309b5b33a6df03cc71e455"
+    },
+    {
+      "path": "src/models/qwen4exp/serve/kv.cpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "46042edd322aaa819574c0bdaab21e03b1c9a6fc0f3021d851b734d67a10457f"
+    },
+    {
+      "path": "src/models/qwen4exp/serve/prompt_read.cpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "788b91793d73941b2ee6453c64270754210f7f82aa87020f6294af6f2a0a218f"
+    },
+    {
+      "path": "src/models/qwen4exp/serve/prompt_read.hpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "c476d8946469420173bd801c898adbbc0f75a1d51f9f703695f1555cb8d74eb7"
+    },
+    {
+      "path": "src/models/qwen4exp/serve/serve.cpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "947b2971903d5c55a79ffe9ef7fbb6c9bf2bc228b3f0dde35d6155cd8bcb1682"
+    },
+    {
+      "path": "src/models/qwen4exp/serve/session.cpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "814cf29292588c19d0c97662c26100762a8388504fb3be4ee94c36b87275aeff"
+    },
+    {
+      "path": "src/models/qwen4exp/serve/slots.cpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "1bd04b62e9149a44c4fa8917507aa69243b7d8f54d9660716a8db48a9c93621b"
+    },
+    {
+      "path": "src/models/qwen4exp/serve/solo.cpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "4b0758ebb619ef97ef1b33b566d416c73ec8ebb32c84f57d6774e101a4d030d2"
+    },
+    {
+      "path": "src/models/qwen4exp/serve/tiers.cpp",
+      "topic": "10-shared-kernels",
+      "state": "divergent",
+      "target_sha256": "27f2860570affcc997845c06077b7a705cc599ad1bd00d54f3c163c8648900e9"
+    },
+    {
+      "path": "src/ngram/ple_reader.cpp",
+      "topic": "05-speculation",
+      "state": "divergent",
+      "target_sha256": "462cd3bb844efacc631102b3b8d35027eb285d5d66233a9397148900e5d4c8ab"
+    },
+    {
+      "path": "src/prefill/fp4_dense.cu",
+      "topic": "03-prefill-cuda",
+      "state": "identical to original Basalt",
+      "target_sha256": "5d8e1d4ddb72a89cce0ce4ba9a13cace762fe1d09ee108a511a049cde1fb366e"
+    },
+    {
+      "path": "src/prefill/fp8_gemm.cu",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "98e25bb92d7ae769a31139d16e6d99fc867374c515ededcb9a934e7c369c8d0a"
+    },
+    {
+      "path": "src/prefill/i8_gemm.cu",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "bfa7e3725948a5db9e07053e9f18273b3aa475f584d5b601c39bd7bbe633738d"
+    },
+    {
+      "path": "src/prefill/mmq/mmq_common.cuh",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "b5214358694b4c70777880ff56f2b52caa9a563c80e43a1ef657d78fc34e2072"
+    },
+    {
+      "path": "src/prefill/moe_fp4.cu",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "5d9962c319f2d57f9a446352684d274b494e4420f120dd4d7207467655d93b77"
+    },
+    {
+      "path": "src/prefill/moe_mxfp8.cu",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "38aba46224e5027706844e7d92fd72060103db4dad397d15cec83178b18bd942"
+    },
+    {
+      "path": "src/prefill/q8_gemm.cu",
+      "topic": "03-prefill-cuda",
+      "state": "identical to original Basalt",
+      "target_sha256": "508260b2c8300d6b35922c38865cde36c87505f41bf6bf247c05a6ca8b47d02b"
+    },
+    {
+      "path": "src/program/cli/startup.cpp",
+      "topic": "08-integration",
+      "state": "divergent",
+      "target_sha256": "deaff2cf126c41d5330dfebbc838cc7b4ad26852f2c5222fd04b03db4d7a8b8f"
+    },
+    {
+      "path": "src/program/serve/request_prefill.cpp",
+      "topic": "08-integration",
+      "state": "identical to original Basalt",
+      "target_sha256": "c12cc42483a817dec90e9657f33037f6b16fbc9c1f4f29d50ca61112c2e07ae0"
+    },
+    {
+      "path": "src/spec/draft_policy.cpp",
+      "topic": "05-speculation",
+      "state": "divergent",
+      "target_sha256": "49471645de0c290f2a25a0e21be8c56708332835bd1f22fd9dca66fc763d4638"
+    },
+    {
+      "path": "tests/core/conversation_cache_test.cpp",
+      "topic": "07-memory-runtime",
+      "state": "divergent",
+      "target_sha256": "fd692e0fe29054a4970671639ae2849b24c32e2dbb43db0469bca87fa77636c0"
+    },
+    {
+      "path": "tests/core/kv_arena_test.cpp",
+      "topic": "04-attention-kv",
+      "state": "divergent",
+      "target_sha256": "43baf0987ebf0faf07cf418c4bd8d48f274f20db2106d7159de0e6f6f9840e30"
+    },
+    {
+      "path": "tests/core/progress_wait_test.cpp",
+      "topic": "07-memory-runtime",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "tests/core/q4s_dense_source_test.cpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "tests/kernels/bf16_gemv_parity.cpp",
+      "topic": "09-test-source",
+      "state": "identical to original Basalt",
+      "target_sha256": "0fab2bc1efc8e8c03a9e1ccaf196e8718eb8069d429e314b82d5764f1e54a5ca"
+    },
+    {
+      "path": "tests/kernels/cpu/q4s_avx2_rows_test.cpp",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "tests/kernels/cpu/sm86_auto_policy_test.cpp",
+      "topic": "09-test-source",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "tests/kernels/dense_ops_parity.cpp",
+      "topic": "09-test-source",
+      "state": "identical to original Basalt",
+      "target_sha256": "f55c45b0d40ef488b1383180d4bcc0be4d477ce81da0178cc65244154109cd4e"
+    },
+    {
+      "path": "tests/kernels/exl3_gpu_parity.cpp",
+      "topic": "09-test-source",
+      "state": "divergent",
+      "target_sha256": "363a3626bdc5d09a76acb8c5f18e169305f129af6ef1d2a4f2943ebfa30907fa"
+    },
+    {
+      "path": "tests/kernels/gdn_seg_split_parity.cpp",
+      "topic": "03-prefill-cuda",
+      "state": "identical to original Basalt",
+      "target_sha256": "07608809c7e2d07c7ff9c6d2a05e6d263015fd7c22f837b84e4f846f55af15e7"
+    },
+    {
+      "path": "tests/kernels/i8_gemm_epilogue_test.cpp",
+      "topic": "09-test-source",
+      "state": "divergent",
+      "target_sha256": "0025d9e415030d5531ced79910a742fecff637054aa3051aa2a82c8b7336b685"
+    },
+    {
+      "path": "tests/kernels/sampler_parity.cpp",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "7f9afaf1e754fbe8c06223c17e9a590439186206345dc5a0e605b33b33fd8580"
+    },
+    {
+      "path": "tests/kernels/window_gemm_parity.cpp",
+      "topic": "09-test-source",
+      "state": "identical to original Basalt",
+      "target_sha256": "337c237139d6242fbea3583fefceebdeb98efac3ed9b42006be6c6c984c7e10f"
+    },
+    {
+      "path": "tests/models/qwen4exp/kernels/dec_gdn_parity.cpp",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "108ffb4bcab07126292badbc82c3009108f06d32c76f5c09093e83117e00f280"
+    },
+    {
+      "path": "tests/models/qwen4exp/kernels/dec_moe_parity.cpp",
+      "topic": "02-expert-staging",
+      "state": "divergent",
+      "target_sha256": "9347b765b5ea60b26b7c7a02fe3e7d79d65ae4e3cadcbf6a3a94dea37570f0dc"
+    },
+    {
+      "path": "tests/models/qwen4exp/kernels/dense_tc_parity.cpp",
+      "topic": "09-test-source",
+      "state": "divergent",
+      "target_sha256": "9c1865827684f7fd8d6475c98a6030fa6c4ec49be97c83cbd7379b76eac25ffa"
+    },
+    {
+      "path": "tests/models/qwen4exp/kernels/hc8_parity.cpp",
+      "topic": "03-prefill-cuda",
+      "state": "identical to original Basalt",
+      "target_sha256": "0b90c201231e0d8311976204b163a4a011c46952de40e8549f91c3485aa2f99b"
+    },
+    {
+      "path": "tests/models/qwen4exp/kernels/kv_hybrid_parity.cpp",
+      "topic": "09-test-source",
+      "state": "divergent",
+      "target_sha256": "612c80d4cd1efbfb994ce3b87965a2775a158b951db0bcbf9c4ef4d754d8f7fb"
+    },
+    {
+      "path": "tests/models/qwen4exp/kernels/mid_chain_parity.cpp",
+      "topic": "09-test-source",
+      "state": "identical to original Basalt",
+      "target_sha256": "5045ca035b412a517a8acd00650de8281fd9f4884c81f74f8e51a65ac5827a91"
+    },
+    {
+      "path": "tests/models/qwen4exp/kernels/native_grouped_parity.cpp",
+      "topic": "09-test-source",
+      "state": "divergent",
+      "target_sha256": "13274c71f5c5f60052142abb02fc3bf30397d55fc1f07c364a4ead737d9bfcd5"
+    },
+    {
+      "path": "tests/models/qwen4exp/kernels/ple_dev_parity.cpp",
+      "topic": "03-prefill-cuda",
+      "state": "identical to original Basalt",
+      "target_sha256": "c8a9abc8954229121862dd1835f189a60e174f3daec7f916bc87cc788f47327f"
+    },
+    {
+      "path": "tests/models/qwen4exp/kernels/ple_win_parity.cpp",
+      "topic": "03-prefill-cuda",
+      "state": "identical to original Basalt",
+      "target_sha256": "3c490ae73690951d1e9251ece82a6c53436d4897b4087dee843dd364625f0c4c"
+    },
+    {
+      "path": "tests/models/qwen4exp/kernels/q6k_head_parity.cpp",
+      "topic": "09-test-source",
+      "state": "identical to original Basalt",
+      "target_sha256": "7ffc652dc14008049ef130727eb187b711f1b590e531c7ecc3bc6c8680165c1d"
+    },
+    {
+      "path": "tests/models/qwen4exp/kernels/qsa_prompt_attn_parity.cpp",
+      "topic": "04-attention-kv",
+      "state": "divergent",
+      "target_sha256": "a8e740580a331893b6ffe1f738ef639724f0a8f01effe42489645e6961639cf5"
+    },
+    {
+      "path": "tests/models/qwen4exp/kernels/qsa_scores_parity.cpp",
+      "topic": "04-attention-kv",
+      "state": "divergent",
+      "target_sha256": "0bad539535d64f017c224043d047e4cf0b181aaf562b18d059c7ca8ab19ac151"
+    },
+    {
+      "path": "tests/models/qwen4exp/kernels/rope_parity.cpp",
+      "topic": "04-attention-kv",
+      "state": "identical to original Basalt",
+      "target_sha256": "bfcb036edcce4ea369d21d939c82c67a7c1337fe5d9631bdcaad354f417564df"
+    },
+    {
+      "path": "tests/models/qwen4exp/kernels/shared_expert_parity.cpp",
+      "topic": "02-expert-staging",
+      "state": "identical to original Basalt",
+      "target_sha256": "bde47eae035e8b74c336c93bdbeffd6119711cc018d0379f4aa1c244508b1d48"
+    },
+    {
+      "path": "tests/models/qwen4exp/mtp_plan_bytes_test.cpp",
+      "topic": "09-test-source",
+      "state": "identical to original Basalt",
+      "target_sha256": "80947a9526a6eed54deeea54d3fbbc3d4442a9df764252986ebb30b2c14632c3"
+    },
+    {
+      "path": "tests/models/qwen4exp/prefill/prefill_mmq_kq_test.cpp",
+      "topic": "03-prefill-cuda",
+      "state": "divergent",
+      "target_sha256": "51f4446292e98626f40901fe591571610223704a6bd71c9843910f6af3e630e1"
+    },
+    {
+      "path": "tools/convert/native_mtp_metadata.py",
+      "topic": "08-integration",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "tools/convert/native_strata_metadata.py",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "tools/convert/native_strata_mtp.py",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "tools/convert/q4s_experts.py",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "tools/convert/q4s_import.py",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    },
+    {
+      "path": "tools/convert/strata_drafter_sidecar.py",
+      "topic": "06-format-compatibility",
+      "state": "path absent",
+      "target_sha256": null
+    }
+  ],
+  "checks": [
+    {
+      "patch": "patches/ampere-review/02-expert-staging.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/ampere-review/03-prefill-cuda.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/ampere-review/04-attention-kv.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/ampere-review/05-speculation.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/ampere-review/06-format-compatibility.patch",
+      "pass": true
+    },
+    {
+      "patch": "patches/ampere-review/07-memory-runtime.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/ampere-review/08-integration.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/ampere-review/09-test-source.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/ampere-review/10-shared-kernels.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/manual-reference/01-build.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/manual-reference/02-expert-staging.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/manual-reference/03-prefill-cuda.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/manual-reference/04-attention-kv.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/manual-reference/05-speculation.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/manual-reference/07-memory-runtime.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/manual-reference/09-test-source.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/manual-reference/10-shared-kernels.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/P2-FP8-Prefill/P2-SM86-FP8-PREFILL.patch",
+      "pass": true
+    },
+    {
+      "patch": "patches/focused/P3-FP8-A8-GEMM/P3-SM86-FP8-A8.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/P4-NVFP4/P4-SM86-NVFP4.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/P5-Decode/Attention-K8V4/ATTENTION-K8V4.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/P5-Decode/HC8-Fused-Router-256-8/HC8-FUSED-ROUTER-256-8.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/P5-Decode/HC8-Paired-Down/HC8-PAIR-DOWN.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/P5-Decode/IQ-Grouped-A3B/IQ-GROUPED-A3B.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/P5-Decode/P5-SM86-IQ-STAGING.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/P5-Decode/PCIe-Fused-Copy-Rebase/PCIE-FUSED-COPY-REBASE.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/P5-Decode/QSA-Quad-Projection/QSA-QUAD-PROJECTION.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/Strata-0179-Comparison/P1-Offload/P1-MORE-ASYNC.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/Strata-0179-Comparison/P10-Hardware-Auto/P10-HARDWARE-AUTO.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/Strata-0179-Comparison/P13-PR2655-Swift/PR2655.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/Strata-0179-Comparison/P2-MonoMoE/P2-MONOMOE-SWAPAB.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/Strata-0179-Comparison/P3-Attention/P3-ATTENTION.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/Strata-0179-Comparison/P4-Speculative/P4-SPECULATIVE.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/Strata-0179-Comparison/P5-Prefill/P5-PREFILL.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/Strata-0179-Comparison/P6-Compatibility/P6-COMPATIBILITY.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/Strata-0179-Comparison/P8-Native-Strata/P8-External-PLE/external-ple.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/Strata-0179-Comparison/P8-Native-Strata/P8.1.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/Strata-0179-Comparison/P8-Native-Strata/P8.2-P8.4-Runtime/runtime.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/Strata-0179-Comparison/P8-Native-Strata/P8.3-P8.5-Companion/companion.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/Strata-0179-Comparison/P8-Native-Strata/P8.5-Direct-Launch/direct-launch.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/Strata-0179-Comparison/P8-Native-Strata/P8.6-Native-Dense/Logical-Sections/logical-sections.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/Strata-0179-Comparison/P8-Native-Strata/P8.6-Native-Dense/MTP/native-mtp-dense.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/Strata-0179-Comparison/P8-Native-Strata/P8.6-Native-Dense/loader.patch",
+      "pass": false
+    },
+    {
+      "patch": "patches/focused/Strata-0179-Comparison/P9-Q4S-AVX2/P9-AVX2.patch",
+      "pass": false
+    }
+  ],
+  "states": {
+    "divergent": 121,
+    "path absent": 86,
+    "identical to original Basalt": 53
+  },
+  "identifier_evidence": {
+    "device staging": [
+      {
+        "identifier": "sm86_device_stage",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "sm86_gpu_experts",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "sm86_iq_stage",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "sm86_dm_tail",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "BASALT_SM86_PCIE_BLOCK_COPY",
+        "matches": 0,
+        "locations": []
+      }
+    ],
+    "offload and expert prediction": [
+      {
+        "identifier": "sm86_more",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "sm86_async_elastic",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "STRATA_Q4_SPECMOEOFF",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "STRATA_Q4_MORE_PREFETCH",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "STRATA_Q4_ASYNC_ELASTIC",
+        "matches": 0,
+        "locations": []
+      }
+    ],
+    "grouped expert kernels": [
+      {
+        "identifier": "native_down_sub8_kernel",
+        "matches": 18,
+        "locations": [
+          {
+            "path": "amperite/sm86/kernels/cuda/iq_kernels_down.cuh",
+            "line": 368
+          },
+          {
+            "path": "amperite/sm86/kernels/cuda/iq_kernels_launch.cuh",
+            "line": 51
+          },
+          {
+            "path": "amperite/sm86/kernels/cuda/iq_kernels_launch.cuh",
+            "line": 233
+          },
+          {
+            "path": "amperite/sm86/kernels/cuda/iq_kernels_launch.cuh",
+            "line": 253
+          },
+          {
+            "path": "amperite/sm86/kernels/cuda/iq_kernels_launch.cuh",
+            "line": 254
+          }
+        ]
+      },
+      {
+        "identifier": "sm86_mmvq_mask",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "sm86_pair",
+        "matches": 0,
+        "locations": []
+      }
+    ],
+    "attention": [
+      {
+        "identifier": "sm86_k8v4_tc",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "sm86_qsa_norm_rope",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "qsa_lsa",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "qsa_ward",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "qsa_verify_share",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "STRATA_Q4_DYN_DRAFT_K",
+        "matches": 0,
+        "locations": []
+      }
+    ],
+    "prefill and FP8": [
+      {
+        "identifier": "BASALT_SM86_A8_TILED",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "BASALT_SM86_HC_PREFILL_TILED",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "sm86_gdnf",
+        "matches": 0,
+        "locations": []
+      }
+    ],
+    "format and speculation": [
+      {
+        "identifier": "q4s_source",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "q4s_dense_source",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "ple_copy_stream",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "STRATA_Q4_PLE_SPEC_BATCH",
+        "matches": 0,
+        "locations": []
+      }
+    ]
+  }
+}

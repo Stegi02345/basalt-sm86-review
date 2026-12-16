@@ -1,0 +1,419 @@
+{
+  "id": "strata-upstream",
+  "repo": "Niko1221/Strata",
+  "branch": "main",
+  "head": "4f07a6b1821ddb9f367ed113d68341d7761b1ceb",
+  "commit_date": "2026-12-16T08:09:24Z",
+  "archived": false,
+  "path_overlap": 0,
+  "total_review_files": 260,
+  "qwen4exp_paths": 0,
+  "related_paths": {
+    "more": [],
+    "monomoe": [
+      "engine/src/q4lite/q4_monomoe_swapab.cuh",
+      "engine/tests/q4lite/test_monomoe_swapab.cu"
+    ],
+    "expert": [
+      "engine/include/strata/core/expert_cache.hpp",
+      "engine/include/strata/core/expert_cache_refuse.hpp",
+      "engine/include/strata/core/expert_nibble.hpp",
+      "engine/include/strata/core/expert_source.hpp",
+      "engine/include/strata/core/ink_expert_policy.hpp",
+      "engine/include/strata/core/peer_experts.hpp",
+      "engine/include/strata/core/remote_expert_opt.hpp",
+      "engine/include/strata/core/remote_experts.hpp",
+      "engine/include/strata/hy4flash_gguf/cpu/expert_layout.hpp",
+      "engine/include/strata/hy4flash_gguf/cpu/native_expert.hpp",
+      "engine/include/strata/hy4flash_gguf/cpu_experts.hpp",
+      "engine/include/strata/hy4flash_gguf/expert_heat.hpp"
+    ],
+    "offload": [],
+    "qsa": [
+      "engine/include/strata/kernels/native_qsa.hpp",
+      "engine/include/strata/kernels/native_qsa_indexer.hpp",
+      "engine/include/strata/kernels/native_qsa_score.hpp",
+      "engine/include/strata/kernels/qsa.hpp",
+      "engine/include/strata/kernels/qsa_batch_check.hpp",
+      "engine/include/strata/kernels/qsa_decode_attn.hpp",
+      "engine/include/strata/kernels/qsa_pattn.hpp",
+      "engine/include/strata/kernels/qsa_prompt_attn.hpp",
+      "engine/include/strata/kernels/qsa_select.hpp",
+      "engine/include/strata/kernels/qsa_two_pass.hpp"
+    ],
+    "attention": [
+      "engine/include/strata/core/dflash2_attention_mode.hpp",
+      "engine/include/strata/hy4flash_gguf/attention.hpp",
+      "engine/src/hy4flash_gguf/attention.cu",
+      "engine/tests/core/dflash2_attention_mode_test.cpp",
+      "engine/tests/hy4flash_gguf/attention_window_parity.cu"
+    ],
+    "ward": [],
+    "lsa": [],
+    "draft": [
+      "engine/include/strata/core/coupled_draft.hpp",
+      "engine/include/strata/core/draft_cap.hpp",
+      "engine/include/strata/core/ink_draft_rule.hpp",
+      "engine/include/strata/core/r9700_q4_draft.hpp",
+      "engine/include/strata/core/rtx30_q4_draft.hpp",
+      "engine/include/strata/program/bdone_drafts.hpp",
+      "engine/include/strata/program/draft_kv_plan.hpp",
+      "engine/include/strata/spec/draft_policy.hpp",
+      "engine/include/strata/spec/draft_source.hpp",
+      "engine/include/strata/spec/draft_vocab.hpp",
+      "engine/include/strata/spec/suffix_drafter.hpp",
+      "engine/src/core/coupled_draft_test.cpp"
+    ],
+    "dflash": [
+      "engine/include/strata/core/dflash2.hpp",
+      "engine/include/strata/core/dflash2_attention_mode.hpp",
+      "engine/include/strata/kernels/dflash2.hpp",
+      "engine/include/strata/kernels/dflash2_mask.hpp",
+      "engine/metal/src/engine/dflash2.inc",
+      "engine/src/comm/split_dflash2.hpp",
+      "engine/src/core/dflash2.cpp",
+      "engine/src/core/dflash2_attn_bench.cpp",
+      "engine/src/core/dflash2_bw_bench.cu",
+      "engine/src/core/dflash2_gemm_bench.cpp",
+      "engine/src/core/dflash2_launch_bench.cu",
+      "engine/src/core/dflash2_parity.cpp"
+    ],
+    "prefill": [
+      "engine/include/strata/hy4flash_gguf/prefill_moe.hpp",
+      "engine/include/strata/prefill/copy_events.hpp",
+      "engine/include/strata/prefill/dense_fp4_tc.hpp",
+      "engine/include/strata/prefill/dense_mmq_notice.hpp",
+      "engine/include/strata/prefill/equal_cut_rule.hpp",
+      "engine/include/strata/prefill/fewrows.hpp",
+      "engine/include/strata/prefill/fit_out_rule.hpp",
+      "engine/include/strata/prefill/fp16_rows_rule.hpp",
+      "engine/include/strata/prefill/fused_tile_rule.hpp",
+      "engine/include/strata/prefill/fused_tq_default.hpp"
+    ],
+    "ple": [
+      "engine/include/strata/core/ple_residency.hpp",
+      "engine/include/strata/kernels/native_ple_postops.hpp",
+      "engine/include/strata/kernels/ple.hpp",
+      "engine/include/strata/ngram/ple_reader.hpp",
+      "engine/include/strata/q4lite/q4_ple.hpp",
+      "engine/metal/src/engine/ple_conv_kw.h",
+      "engine/metal/tests/ple_conv_kw_test.cpp",
+      "engine/src/core/ple_residency_test.cpp",
+      "engine/src/kernels/cuda/native_ple_postops.cu",
+      "engine/src/kernels/cuda/ple.cu",
+      "engine/src/kernels/ple_fp8_parity.cpp",
+      "engine/src/kernels/ple_iq4nl_dequant_test.cpp"
+    ],
+    "q4s": [
+      "engine/include/strata/core/q4s_header.hpp",
+      "engine/include/strata/kernels/q4s_expert.hpp",
+      "engine/src/kernels/cpu/q4s_avx2.cpp",
+      "engine/src/kernels/cpu/q4s_cpu.cpp",
+      "engine/src/kernels/cpu/q4s_cpu_kern.hpp",
+      "engine/src/kernels/cuda/q4s_expert.cu",
+      "engine/src/kernels/cuda/q4s_expert_hip_wmma.inc",
+      "engine/src/kernels/q4s_parity.cpp",
+      "engine/sycl/include/strata/kernels/q4s_expert_sycl.hpp",
+      "engine/sycl/src/kernels/cuda/q4s_expert.dp.cpp",
+      "engine/sycl/src/kernels/sycl_q4s_parity.cpp",
+      "engine/tests/core/q4s_layout_cpu_test.cpp"
+    ],
+    "native_dense": [
+      "engine/include/strata/core/native_dense.hpp",
+      "engine/src/core/native_dense.cpp",
+      "engine/src/kernels/native_dense_parity.cpp",
+      "engine/src/kernels/native_dense_types_parity.cpp",
+      "engine/sycl/src/core/native_dense.cpp",
+      "engine/tests/core/native_dense_hc_default_test.cpp",
+      "engine/tests/core/native_dense_ple_key_test.cpp",
+      "engine/tests/core/native_dense_price_test.cpp"
+    ],
+    "kv": [
+      "engine/include/strata/core/ink_kv_grow.hpp",
+      "engine/include/strata/core/ink_kv_reserve.hpp",
+      "engine/include/strata/core/ink_kv_rule.hpp",
+      "engine/include/strata/core/kv_grow_rules.hpp",
+      "engine/include/strata/core/kv_host_dma.hpp",
+      "engine/include/strata/core/kv_lazy.hpp",
+      "engine/include/strata/core/shared_kv_plan.hpp",
+      "engine/include/strata/core/shared_kv_pool.hpp",
+      "engine/include/strata/core/slot_kv_vmm.hpp",
+      "engine/include/strata/hy4flash_gguf/kv_cache.hpp",
+      "engine/include/strata/kernels/kv_fp8.hpp",
+      "engine/include/strata/kernels/kv_q4.hpp"
+    ],
+    "sm86": []
+  },
+  "mode": "architecture reference only; no direct patch checks",
+  "identifier_evidence": {
+    "device staging": [
+      {
+        "identifier": "sm86_device_stage",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "sm86_gpu_experts",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "sm86_iq_stage",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "sm86_dm_tail",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "BASALT_SM86_PCIE_BLOCK_COPY",
+        "matches": 0,
+        "locations": []
+      }
+    ],
+    "offload and expert prediction": [
+      {
+        "identifier": "sm86_more",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "sm86_async_elastic",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "STRATA_Q4_SPECMOEOFF",
+        "matches": 4,
+        "locations": [
+          {
+            "path": "engine/src/q4lite/q4_engine.cu",
+            "line": 1684
+          },
+          {
+            "path": "engine/src/q4lite/q4_specmoeoff.hpp",
+            "line": 4
+          },
+          {
+            "path": "engine/src/q4lite/q4_specmoeoff.hpp",
+            "line": 69
+          },
+          {
+            "path": "engine/tests/q4lite/q4_specmoeoff_test.cpp",
+            "line": 16
+          }
+        ]
+      },
+      {
+        "identifier": "STRATA_Q4_MORE_PREFETCH",
+        "matches": 3,
+        "locations": [
+          {
+            "path": "engine/src/q4lite/q4_specmoeoff.hpp",
+            "line": 6
+          },
+          {
+            "path": "engine/src/q4lite/q4_specmoeoff.hpp",
+            "line": 74
+          },
+          {
+            "path": "engine/tests/q4lite/q4_specmoeoff_test.cpp",
+            "line": 17
+          }
+        ]
+      },
+      {
+        "identifier": "STRATA_Q4_ASYNC_ELASTIC",
+        "matches": 5,
+        "locations": [
+          {
+            "path": "engine/src/q4lite/q4_elastic.cu",
+            "line": 141
+          },
+          {
+            "path": "engine/src/q4lite/q4_elastic.cu",
+            "line": 728
+          },
+          {
+            "path": "engine/src/q4lite/q4_specmoeoff.hpp",
+            "line": 8
+          },
+          {
+            "path": "engine/src/q4lite/q4_specmoeoff.hpp",
+            "line": 84
+          },
+          {
+            "path": "engine/tests/q4lite/q4_specmoeoff_test.cpp",
+            "line": 18
+          }
+        ]
+      }
+    ],
+    "grouped expert kernels": [
+      {
+        "identifier": "native_down_sub8_kernel",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "sm86_mmvq_mask",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "sm86_pair",
+        "matches": 0,
+        "locations": []
+      }
+    ],
+    "attention": [
+      {
+        "identifier": "sm86_k8v4_tc",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "sm86_qsa_norm_rope",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "qsa_lsa",
+        "matches": 3,
+        "locations": [
+          {
+            "path": "engine/src/q4lite/q4_main.cpp",
+            "line": 102
+          },
+          {
+            "path": "engine/src/q4lite/q4_main.cpp",
+            "line": 247
+          },
+          {
+            "path": "engine/src/q4lite/q4_main.cpp",
+            "line": 326
+          }
+        ]
+      },
+      {
+        "identifier": "qsa_ward",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "qsa_verify_share",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "STRATA_Q4_DYN_DRAFT_K",
+        "matches": 6,
+        "locations": [
+          {
+            "path": "engine/src/q4lite/q4_mtp.cu",
+            "line": 2082
+          },
+          {
+            "path": "engine/src/q4lite/q4_mtp.cu",
+            "line": 2328
+          },
+          {
+            "path": "engine/src/q4lite/q4_mtp.cu",
+            "line": 2339
+          },
+          {
+            "path": "engine/src/q4lite/q4_specmoeoff.hpp",
+            "line": 9
+          },
+          {
+            "path": "engine/src/q4lite/q4_specmoeoff.hpp",
+            "line": 89
+          }
+        ]
+      }
+    ],
+    "prefill and FP8": [
+      {
+        "identifier": "BASALT_SM86_A8_TILED",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "BASALT_SM86_HC_PREFILL_TILED",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "sm86_gdnf",
+        "matches": 0,
+        "locations": []
+      }
+    ],
+    "format and speculation": [
+      {
+        "identifier": "q4s_source",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "q4s_dense_source",
+        "matches": 0,
+        "locations": []
+      },
+      {
+        "identifier": "ple_copy_stream",
+        "matches": 12,
+        "locations": [
+          {
+            "path": "engine/src/q4lite/q4_engine.cu",
+            "line": 2187
+          },
+          {
+            "path": "engine/src/q4lite/q4_specmoeoff.cu",
+            "line": 376
+          },
+          {
+            "path": "engine/src/q4lite/q4_specmoeoff.cu",
+            "line": 477
+          },
+          {
+            "path": "engine/src/q4lite/q4_specmoeoff.cu",
+            "line": 486
+          },
+          {
+            "path": "engine/src/q4lite/q4_specmoeoff.cu",
+            "line": 617
+          }
+        ]
+      },
+      {
+        "identifier": "STRATA_Q4_PLE_SPEC_BATCH",
+        "matches": 8,
+        "locations": [
+          {
+            "path": "engine/include/strata/kernels/ngram.hpp",
+            "line": 221
+          },
+          {
+            "path": "engine/src/kernels/ngram.cpp",
+            "line": 294
+          },
+          {
+            "path": "engine/src/q4lite/q4_engine.cu",
+            "line": 2186
+          },
+          {
+            "path": "engine/src/q4lite/q4_engine.hpp",
+            "line": 100
+          },
+          {
+            "path": "engine/src/q4lite/q4_mtp.cu",
+            "line": 2172
+          }
+        ]
+      }
+    ]
+  }
+}

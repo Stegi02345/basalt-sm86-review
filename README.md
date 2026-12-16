@@ -14,6 +14,7 @@ This repository collects source changes for Ampere inference, with a focus on si
 - [Provenance](docs/PROVENANCE.md): original contributors, source references and licenses.
 - [Review procedure](docs/REVIEW.md): how to reproduce the textual checks and what remains open.
 - [Manifest](manifest.json): pinned revisions, checksums, file classifications and exclusions.
+- [Target compatibility](COMPATIBILITY.md): pinned reviews for other Basalt and Strata projects.
 
 Three categories of material are kept separate:
 
